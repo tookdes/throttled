@@ -54,7 +54,7 @@ ICCMAX_KEYS = (
     'ICCMAX.BALANCED',
     'ICCMAX.POWER_SAVER',
 )
-power = {'source': None, 'method': 'polling', 'ppd_profile': None}
+power = {'source': None, 'method': 'polling', 'ppd_profile': None, 'reapply_pending': False}
 # Serialize profile publication and provide an immediate wakeup path for AC/PPD/resume changes.
 config_lock = Lock()
 profile_wake_event = Event()
@@ -592,6 +592,7 @@ def handle_sleep_prepare(sleeping, config_or_state):
     with config_lock:
         config = _current_config(config_or_state)
         if config_is_enabled(config):
+            power['reapply_pending'] = True
             profile_wake_event.set()
 
 
@@ -1573,6 +1574,8 @@ def _power_thread(state, exit_event):
         with config_lock:
             power_source = power['source']
             ppd_profile = power.get('ppd_profile')
+            reapply_pending = bool(power.get('reapply_pending'))
+            power['reapply_pending'] = False
         effective_profile = resolve_effective_profile(config, source=power_source, ppd_profile=ppd_profile)
 
         # Enabled=False is a hard write barrier, including the iteration that
@@ -1592,7 +1595,11 @@ def _power_thread(state, exit_event):
                     log(f'[D] core {index} thermal status: {key.replace("_", " ")} = {value}')
 
         # Re-apply one-shot profile settings after source/PPD/resume wake.
-        profile_changed = power_source != applied_source or effective_profile != applied_profile
+        profile_changed = (
+            power_source != applied_source
+            or effective_profile != applied_profile
+            or reapply_pending
+        )
         if profile_changed:
             log(f'[I] Profile active: {effective_profile:s} (Source: {power_source:s}, PPD: {ppd_profile or "None"})')
             undervolt(config, source=power_source, profile=effective_profile)
@@ -1915,6 +1922,9 @@ def main():
     if not config_is_enabled(config):
         log('[I] Throttled is disabled in config file... Quitting. :(')
         return
+
+    if os.geteuid() != 0:
+        fatal('No root no party. Try again with sudo.')
 
     cpuid = None
     if not args.force:
