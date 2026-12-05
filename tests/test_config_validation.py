@@ -214,6 +214,7 @@ class ConfigValidationTests(unittest.TestCase):
         with (
             mock.patch.object(throttled, 'build_arg_parser', return_value=parser),
             mock.patch.object(throttled, 'load_config', return_value=config),
+            mock.patch.object(throttled.os, 'geteuid', return_value=0),
             mock.patch.object(throttled, 'check_kernel'),
             mock.patch.object(throttled, 'check_cpu', return_value=cpuid),
             mock.patch.object(throttled, 'set_msr_allow_writes'),
@@ -231,7 +232,7 @@ class ConfigValidationTests(unittest.TestCase):
         ):
             throttled.main()
 
-        thread.assert_any_call(target=throttled.monitor, args=(mock.ANY, 0.5, cpuid))
+        thread.assert_any_call(target=throttled.monitor, args=(mock.ANY, 0.5, cpuid, config))
 
     def test_load_config_disables_malformed_power_limits(self):
         throttled = load_throttled()
