@@ -619,19 +619,30 @@ class ConfigValidationTests(unittest.TestCase):
 
         writemsr.assert_called_once()
 
-    def test_loader_vets_the_synthesized_undervolt_profile_against_default_planes(self):
+    def test_loader_does_not_synthesize_missing_undervolt_profiles(self):
         throttled = load_throttled()
         throttled.args.config = self.write_config(
-            '[DEFAULT]\nGPU: bogus\n[GENERAL]\nEnabled: True\n[AC]\nUpdate_Rate_s: 5\n[UNDERVOLT.AC]\nGPU: -50\n'
+            '[DEFAULT]\nGPU: bogus\n[GENERAL]\nEnabled: True\n[AC]\nUpdate_Rate_s: 5\n'
+            '[UNDERVOLT.AC]\nGPU: -50\n'
         )
 
         with mock.patch.object(throttled, 'warning'):
             config = throttled.load_config()
 
         self.assertEqual(config.getfloat('UNDERVOLT.AC', 'GPU'), -50)
-        self.assertEqual(config.getfloat('UNDERVOLT.BATTERY', 'GPU'), 0)
-
-    def test_loader_lets_the_synthesized_undervolt_profile_inherit_valid_defaults(self):
+        self.assertNotIn('UNDERVOLT.BATTERY', config)
+        self.assertEqual(
+            throttled._get_profiled_float(
+                config,
+                'UNDERVOLT',
+                'GPU',
+                profile='BATTERY',
+                source='BATTERY',
+                default=0.0,
+            ),
+            0.0,
+        )
+    def test_missing_undervolt_profile_does_not_inherit_ac_or_default_section(self):
         throttled = load_throttled()
         throttled.args.config = self.write_config(
             '[DEFAULT]\nCORE: -100\nCACHE: -100\n[GENERAL]\nEnabled: True\n[AC]\nUpdate_Rate_s: 5\n'
@@ -641,11 +652,19 @@ class ConfigValidationTests(unittest.TestCase):
         with mock.patch.object(throttled, 'warning'):
             config = throttled.load_config()
 
-        self.assertEqual(config.getfloat('UNDERVOLT.BATTERY', 'CORE'), -100)
-        self.assertEqual(config.getfloat('UNDERVOLT.BATTERY', 'CACHE'), -100)
-        self.assertEqual(config.getfloat('UNDERVOLT.BATTERY', 'GPU'), 0)
         self.assertEqual(config.getfloat('UNDERVOLT.AC', 'CORE'), -100)
-
+        self.assertNotIn('UNDERVOLT.BATTERY', config)
+        self.assertEqual(
+            throttled._get_profiled_float(
+                config,
+                'UNDERVOLT',
+                'CORE',
+                profile='BATTERY',
+                source='BATTERY',
+                default=0.0,
+            ),
+            0.0,
+        )
     def test_loader_removes_masked_power_limits_from_both_layers(self):
         throttled = load_throttled()
         throttled.args.config = self.write_config(
@@ -671,7 +690,7 @@ class ConfigValidationTests(unittest.TestCase):
             config = throttled.load_config()
 
         self.assertEqual(config.getfloat('UNDERVOLT.AC', 'CORE'), 0.0)
-        self.assertEqual(config.getfloat('UNDERVOLT.BATTERY', 'CORE'), 0.0)
+        self.assertNotIn('UNDERVOLT.BATTERY', config)
         messages = [call.args[0] for call in warning.call_args_list]
         self.assertTrue(any('[UNDERVOLT.AC]' in message for message in messages))
         self.assertTrue(any('[DEFAULT]' in message for message in messages))
