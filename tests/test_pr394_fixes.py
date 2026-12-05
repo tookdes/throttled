@@ -308,7 +308,7 @@ class PR394FixTests(unittest.TestCase):
 
         self.assertIsNone(opened)
         mmio.assert_called_once_with(0xFED159A0, 8, readonly=True)
-        mapping.close.assert_called_once_with()
+        mapping.__exit__.assert_called_once_with(None, None, None)
         self.assertIn('preflight mismatch', warning.call_args.args[0])
     def test_mchbar_reader_retries_a_complete_pair_after_either_ecam_read_fails(self):
         throttled = load_throttled()
