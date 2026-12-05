@@ -696,9 +696,12 @@ async def setup_dbus_signal_handlers(config_or_state):
             try:
                 login1_introspection = await bus.introspect(LOGIN1_SERVICE, LOGIN1_PATH)
             except DBusError as e:
-                if e.type != ErrorType.SERVICE_UNKNOWN.value or resume_required:
+                if e.type != ErrorType.SERVICE_UNKNOWN.value:
                     raise
-                warning('login1 is unavailable; resume-time reapplication is disabled.')
+                warning(
+                    'login1 is unavailable; immediate resume reapplication is disabled '
+                    'and the periodic power loop remains the fallback.'
+                )
                 return context
             login1 = bus.get_proxy_object(LOGIN1_SERVICE, LOGIN1_PATH, login1_introspection)
             login1_manager = login1.get_interface(LOGIN1_MANAGER_INTERFACE)
