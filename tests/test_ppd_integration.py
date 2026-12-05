@@ -36,6 +36,64 @@ class PowerProfilesDaemonIntegrationTests(unittest.TestCase):
         eff = throttled.resolve_effective_profile(self.config, source='BATTERY', ppd_profile='balanced')
         self.assertEqual(eff, 'BATTERY')
 
+    def test_profiled_control_precedence_is_composite_then_ppd_then_source_then_global(self):
+        config = ConfigParser()
+        config.read_dict({
+            'GENERAL': {'Enabled': 'True'},
+            'AC': {'Update_Rate_s': '5'},
+            'BATTERY': {'Update_Rate_s': '30'},
+            'UNDERVOLT': {'CORE': '-20'},
+            'UNDERVOLT.BATTERY': {'CORE': '-40'},
+            'UNDERVOLT.PERFORMANCE': {'CORE': '-60'},
+            'UNDERVOLT.PERFORMANCE.BATTERY': {'CORE': '-80'},
+        })
+
+        self.assertEqual(
+            throttled._get_profiled_float(
+                config,
+                'UNDERVOLT',
+                'CORE',
+                profile='PERFORMANCE.BATTERY',
+                source='BATTERY',
+            ),
+            -80,
+        )
+        config.remove_section('UNDERVOLT.PERFORMANCE.BATTERY')
+        self.assertEqual(
+            throttled._get_profiled_float(
+                config,
+                'UNDERVOLT',
+                'CORE',
+                profile='PERFORMANCE.BATTERY',
+                source='BATTERY',
+            ),
+            -60,
+        )
+        config.remove_section('UNDERVOLT.PERFORMANCE')
+        self.assertEqual(
+            throttled._get_profiled_float(
+                config,
+                'UNDERVOLT',
+                'CORE',
+                profile='PERFORMANCE.BATTERY',
+                source='BATTERY',
+            ),
+            -40,
+        )
+
+    def test_ppd_callback_wakes_power_thread_immediately(self):
+        throttled.profile_wake_event.clear()
+        throttled.power['ppd_profile'] = None
+
+        throttled.handle_ppd_properties_changed(
+            throttled.PPD_INTERFACE,
+            {'ActiveProfile': 'performance'},
+            [],
+        )
+
+        self.assertEqual(throttled.power['ppd_profile'], 'performance')
+        self.assertTrue(throttled.profile_wake_event.is_set())
+
     def test_configured_profiles_includes_custom_ppd_sections(self):
         profiles = throttled.get_configured_power_profiles(self.config)
         self.assertIn('AC', profiles)
