@@ -87,7 +87,10 @@ class DBusHelperTests(unittest.TestCase):
                 context = asyncio.run(throttled.setup_dbus_signal_handlers(config))
 
         self.assertIn('upower', context)
-        warning.assert_called_once_with('login1 is unavailable; resume-time reapplication is disabled.')
+        warning.assert_called_once_with(
+            'login1 is unavailable; immediate resume reapplication is disabled '
+            'and the periodic power loop remains the fallback.'
+        )
         bus.disconnect.assert_not_called()
 
 
@@ -99,8 +102,9 @@ class DBusLoopTests(unittest.IsolatedAsyncioTestCase):
         context = {'bus': bus}
 
         with mock.patch.object(throttled, 'setup_dbus_signal_handlers', return_value=context):
-            with self.assertRaisesRegex(ConnectionError, 'bus lost'):
-                await asyncio.wait_for(throttled.run_dbus_loop(object()), timeout=1)
+            with mock.patch.object(throttled, '_poll_ppd_profile', new=mock.AsyncMock()):
+                with self.assertRaisesRegex(ConnectionError, 'bus lost'):
+                    await asyncio.wait_for(throttled.run_dbus_loop(object()), timeout=1)
 
         bus.wait_for_disconnect.assert_awaited_once_with()
         bus.disconnect.assert_called_once_with()
