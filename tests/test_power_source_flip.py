@@ -53,18 +53,18 @@ class PowerSourceFlipTests(unittest.TestCase):
                 throttled.power['source'] = source
                 self.assertIs(throttled._hwp_mode(make_config({'AC': options})), expected)
 
-    def test_resume_listener_checks_the_planes_each_key_actually_supports(self):
+    def test_resume_listener_follows_enabled_state(self):
         throttled = load_throttled()
-
         enabled = {'Enabled': True}
-        self.assertFalse(
+        disabled = {'Enabled': False}
+        self.assertTrue(
             throttled.should_listen_for_resume(make_config({'GENERAL': enabled, 'ICCMAX.AC': {'UNCORE': 200}}))
         )
         self.assertTrue(
             throttled.should_listen_for_resume(make_config({'GENERAL': enabled, 'ICCMAX.AC': {'CORE': 200}}))
         )
-        self.assertTrue(
-            throttled.should_listen_for_resume(make_config({'GENERAL': enabled, 'UNDERVOLT.AC': {'ANALOGIO': -50}}))
+        self.assertFalse(
+            throttled.should_listen_for_resume(make_config({'GENERAL': disabled, 'ICCMAX.AC': {'CORE': 200}}))
         )
 
     def test_set_icc_max_honors_an_explicit_power_source(self):

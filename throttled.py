@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from errno import EACCES, EIO, ENOENT, EPERM
 from platform import uname
 from subprocess import check_output, CalledProcessError, PIPE
-from threading import Event, Lock, Thread, current_thread, main_thread
+from threading import Condition, Event, Lock, Thread, current_thread, main_thread
 from time import monotonic, sleep, time
 
 from mmio import MMIO, MMIOError
@@ -38,6 +38,9 @@ from throttled_version import __version__
 DEFAULT_SYSFS_POWER_PATH = '/sys/class/power_supply/AC*/online'
 UPOWER_SERVICE = 'org.freedesktop.UPower'
 UPOWER_PATH = '/org/freedesktop/UPower'
+PPD_SERVICE = 'net.hadess.PowerProfiles'
+PPD_PATH = '/net/hadess/PowerProfiles'
+PPD_INTERFACE = 'net.hadess.PowerProfiles'
 LOGIN1_SERVICE = 'org.freedesktop.login1'
 LOGIN1_PATH = '/org/freedesktop/login1'
 LOGIN1_MANAGER_INTERFACE = 'org.freedesktop.login1.Manager'
@@ -48,15 +51,31 @@ TRIP_TEMP_RANGE = [40, 97]
 PKG_POWER_LIMIT_POWER_MASK = (1 << 15) - 1
 PKG_POWER_LIMIT_TIME_WINDOW_MASK = (1 << 7) - 1
 PKG_POWER_LIMIT_LOCK_BIT = 63
-POWER_PROFILES = ('AC', 'BATTERY')
-UNDERVOLT_KEYS = ('UNDERVOLT', 'UNDERVOLT.AC', 'UNDERVOLT.BATTERY')
-ICCMAX_KEYS = ('ICCMAX', 'ICCMAX.AC', 'ICCMAX.BATTERY')
+POWER_PROFILES = ('AC', 'BATTERY', 'PERFORMANCE', 'BALANCED', 'POWER_SAVER')
+UNDERVOLT_KEYS = (
+    'UNDERVOLT',
+    'UNDERVOLT.AC',
+    'UNDERVOLT.BATTERY',
+    'UNDERVOLT.PERFORMANCE',
+    'UNDERVOLT.BALANCED',
+    'UNDERVOLT.POWER_SAVER',
+)
+ICCMAX_KEYS = (
+    'ICCMAX',
+    'ICCMAX.AC',
+    'ICCMAX.BATTERY',
+    'ICCMAX.PERFORMANCE',
+    'ICCMAX.BALANCED',
+    'ICCMAX.POWER_SAVER',
+)
 DAEMON_LOCK_PATH = '/run/throttled/daemon.lock'
 _daemon_lock_file = None
-power = {'source': None, 'method': 'polling'}
+power = {'source': None, 'method': 'polling', 'ppd_profile': None, 'reapply_pending': False}
 # Serialize config/source publication separately from low-level hardware writes.
 config_lock = Lock()
 hardware_lock = Lock()
+profile_wake_event = Event()
+power_wake_condition = Condition()
 MSR_DICT = {
     'MSR_PLATFORM_INFO': 0xCE,
     'MSR_OC_MAILBOX': 0x150,
@@ -510,37 +529,73 @@ def config_is_enabled(config):
     return config.getboolean('GENERAL', 'Enabled', fallback=False)
 
 
+def _signal_power_wake():
+    """Wake the power loop after source/profile/resume/shutdown changes."""
+    with power_wake_condition:
+        profile_wake_event.set()
+        power_wake_condition.notify_all()
+
+
+def _wait_for_power_event(exit_event, timeout):
+    """Wait for shutdown, a profile wake, or the periodic timeout."""
+    if not isinstance(exit_event, Event):
+        exit_event.wait(timeout)
+        return
+    with power_wake_condition:
+        power_wake_condition.wait_for(
+            lambda: exit_event.is_set() or profile_wake_event.is_set(),
+            timeout=timeout,
+        )
+
+
 def handle_sleep_prepare(sleeping, config_or_state):
     if sleeping:
         return
-
     with config_lock:
         config = _current_config(config_or_state)
-        regs = _current_regs(config_or_state)
-        source = power['source']
+        if config_is_enabled(config):
+            power['reapply_pending'] = True
+    if config_is_enabled(config):
+        _signal_power_wake()
 
-    if not config_is_enabled(config) or source not in POWER_PROFILES:
-        return
 
-    with hardware_lock:
-        mmio_powercap = find_mmio_package_zone()
-        mchbar_mmio = None
-        if regs is not None and 'MSR_PKG_POWER_LIMIT' in regs.get(source, {}):
-            baseline = readmsr('MSR_PKG_POWER_LIMIT', cpu=0)
-            mchbar_mmio = open_mchbar_power_limit_mmio(expected_msr=baseline)
-        try:
-            apply_runtime_profile(
-                config,
-                regs,
-                source,
-                mmio_powercap=mmio_powercap,
-                mchbar_mmio=mchbar_mmio,
-                apply_mailbox=True,
-                apply_hwp=_hwp_should_apply_event(config, source),
-            )
-        finally:
-            if mchbar_mmio is not None:
-                mchbar_mmio.close()
+def ppd_to_config_section(profile_name):
+    """Normalize a power-profiles-daemon name into a config section."""
+    if not profile_name:
+        return None
+    mapping = {
+        'performance': 'PERFORMANCE',
+        'balanced': 'BALANCED',
+        'power-saver': 'POWER_SAVER',
+        'power_saver': 'POWER_SAVER',
+    }
+    return mapping.get(str(profile_name).lower(), str(profile_name).upper())
+
+
+def resolve_effective_profile(config, source=None, ppd_profile=None):
+    """Resolve composite PPD/source -> PPD -> source -> first configured."""
+    src = source or power.get('source') or 'AC'
+    ppd = ppd_profile or power.get('ppd_profile')
+    ppd_sec = ppd_to_config_section(ppd)
+    if ppd_sec:
+        composite = f'{ppd_sec}.{src}'
+        if composite in config:
+            return composite
+        if ppd_sec in config:
+            return ppd_sec
+    if src in config:
+        return src
+    configured = get_configured_power_profiles(config)
+    return configured[0] if configured else src
+
+
+def handle_ppd_properties_changed(if_name, changed, invalidated):
+    if 'ActiveProfile' in changed:
+        new_profile = str(unwrap_dbus_value(changed['ActiveProfile']))
+        with config_lock:
+            power['ppd_profile'] = new_profile
+        _signal_power_wake()
+        log(f'[I] Power profile changed via PPD: {new_profile}')
 
 
 def handle_ac_properties_changed(if_name, changed, invalidated):
@@ -548,46 +603,13 @@ def handle_ac_properties_changed(if_name, changed, invalidated):
         with config_lock:
             power['method'] = 'dbus'
             power['source'] = 'BATTERY' if bool(unwrap_dbus_value(changed['OnBattery'])) else 'AC'
+        _signal_power_wake()
 
 
 def should_listen_for_resume(config):
-    if not config_is_enabled(config):
-        return False
-
-    if any(
-        config.getfloat(key, plane, fallback=0) != 0
-        for keys, planes in ((UNDERVOLT_KEYS, VOLTAGE_PLANES), (ICCMAX_KEYS, CURRENT_PLANES))
-        for key in keys
-        for plane in planes
-    ):
-        return True
-
-    if config.getboolean('AC', 'HWP_Mode', fallback=False):
-        return True
-
-    resume_options = (
-        'HWP_EPP',
-        'Disable_Turbo',
-        'BDPROCHOT_Enabled',
-        'Trip_Temp_C',
-        'cTDP',
-        'PL1_Tdp_W',
-        'PL1_Duration_s',
-        'PL2_Tdp_W',
-        'PL2_Duration_s',
-        'PL1_Enable',
-        'PL1_Clamp',
-        'PL2_Enable',
-        'PL2_Clamp',
-    )
-    return any(
-        profile in config
-        and (
-            any(config.has_option(profile, option) for option in resume_options)
-            or config.getboolean(profile, 'Disable_BDPROCHOT', fallback=False)
-        )
-        for profile in POWER_PROFILES
-    )
+    # Any enabled profile may contain TPL/HWP/TCC/turbo/BD PROCHOT/mailbox
+    # controls that firmware can rewrite over suspend.
+    return config_is_enabled(config)
 
 
 async def setup_dbus_signal_handlers(config_or_state):
@@ -605,16 +627,30 @@ async def setup_dbus_signal_handlers(config_or_state):
         context['upower'] = upower
         context['upower_properties'] = upower_properties
 
-        resume_required = should_listen_for_resume(config)
-        if resume_required or (
+        try:
+            ppd_introspection = await bus.introspect(PPD_SERVICE, PPD_PATH)
+            ppd = bus.get_proxy_object(PPD_SERVICE, PPD_PATH, ppd_introspection)
+            ppd_properties = ppd.get_interface(DBUS_PROPERTIES_INTERFACE)
+            ppd_properties.on_properties_changed(handle_ppd_properties_changed)
+            active_profile_variant = await ppd_properties.call_get(PPD_INTERFACE, 'ActiveProfile')
+            power['ppd_profile'] = str(unwrap_dbus_value(active_profile_variant))
+            context['ppd'] = ppd
+            context['ppd_properties'] = ppd_properties
+        except DBusError:
+            pass
+
+        if should_listen_for_resume(config) or (
             config_is_enabled(config) and config.getboolean('GENERAL', 'Autoreload', fallback=False)
         ):
             try:
                 login1_introspection = await bus.introspect(LOGIN1_SERVICE, LOGIN1_PATH)
             except DBusError as e:
-                if e.type != ErrorType.SERVICE_UNKNOWN.value or resume_required:
+                if e.type != ErrorType.SERVICE_UNKNOWN.value:
                     raise
-                warning('login1 is unavailable; resume-time reapplication is disabled.')
+                warning(
+                    'login1 is unavailable; immediate resume reapplication is disabled '
+                    'and the periodic power loop remains the fallback.'
+                )
                 return context
             login1 = bus.get_proxy_object(LOGIN1_SERVICE, LOGIN1_PATH, login1_introspection)
             login1_manager = login1.get_interface(LOGIN1_MANAGER_INTERFACE)
@@ -628,11 +664,41 @@ async def setup_dbus_signal_handlers(config_or_state):
         raise
 
 
+async def _poll_ppd_profile(context):
+    """Recover PPD integration after late start or daemon restart."""
+    bus = context['bus']
+    last_profile = power.get('ppd_profile')
+    while True:
+        try:
+            ppd_introspection = await bus.introspect(PPD_SERVICE, PPD_PATH)
+            ppd = bus.get_proxy_object(PPD_SERVICE, PPD_PATH, ppd_introspection)
+            properties = ppd.get_interface(DBUS_PROPERTIES_INTERFACE)
+            active = str(unwrap_dbus_value(await properties.call_get(PPD_INTERFACE, 'ActiveProfile')))
+            if active != last_profile:
+                handle_ppd_properties_changed(PPD_INTERFACE, {'ActiveProfile': active}, [])
+                last_profile = active
+            context['ppd'] = ppd
+            context['ppd_properties'] = properties
+        except Exception:
+            if last_profile is not None:
+                with config_lock:
+                    power['ppd_profile'] = None
+                _signal_power_wake()
+                last_profile = None
+        await asyncio.sleep(2)
+
+
 async def run_dbus_loop(config_or_state):
     context = await setup_dbus_signal_handlers(config_or_state)
+    ppd_task = asyncio.create_task(_poll_ppd_profile(context))
     try:
         await context['bus'].wait_for_disconnect()
     finally:
+        ppd_task.cancel()
+        try:
+            await ppd_task
+        except asyncio.CancelledError:
+            pass
         context['bus'].disconnect()
 
 
@@ -917,21 +983,65 @@ def get_undervolt(plane=None, convert=False):
     return out
 
 
-def undervolt(config, source=None):
+def get_configured_control_sections(config, prefix):
+    """Return configured control sections, including PPD/composite variants."""
+    return [
+        section for section in config.sections()
+        if section == prefix or section.startswith(prefix + '.')
+    ]
+
+
+def _control_section_candidates(prefix, profile=None, source=None):
+    candidates = []
+    profile = profile or source
+    source = source or power.get('source') or 'AC'
+    if profile:
+        candidates.append(f'{prefix}.{profile}')
+        if '.' in profile:
+            candidates.append(f'{prefix}.{profile.split(".", 1)[0]}')
+    candidates.extend((f'{prefix}.{source}', prefix))
+    result = []
+    for section in candidates:
+        if section not in result:
+            result.append(section)
+    return result
+
+
+def _get_profiled_float(config, prefix, option, profile=None, source=None, default=None):
+    """Resolve explicit composite -> PPD -> source -> global control values."""
+    option_key = config.optionxform(option)
+    saw_section = False
+    for section in _control_section_candidates(prefix, profile=profile, source=source):
+        if section not in config:
+            continue
+        saw_section = True
+        if option_key in config._sections.get(section, {}):
+            return config.getfloat(section, option)
+    if saw_section and option_key in config.defaults():
+        return config.getfloat(config.default_section, option)
+    return default
+
+
+def undervolt(config, source=None, profile=None):
     """Apply all configured voltage planes transactionally with persistent recovery."""
-    source = source or power['source']
-    section = f'UNDERVOLT.{source}'
-    if (section not in config and 'UNDERVOLT' not in config) or 'UNDERVOLT' in UNSUPPORTED_FEATURES:
+    source = source or power.get('source') or 'AC'
+    profile = profile or source
+    if not any(section in config for section in _control_section_candidates(
+        'UNDERVOLT', profile=profile, source=source
+    )) or 'UNDERVOLT' in UNSUPPORTED_FEATURES:
         return
 
     original = {}
     desired = {}
     changed_planes = []
     for plane in VOLTAGE_PLANES:
-        write_offset_mv = config.getfloat(
-            section,
+        write_offset_mv = _get_profiled_float(
+            config,
+            'UNDERVOLT',
             plane,
-            fallback=config.getfloat('UNDERVOLT', plane, fallback=0.0),
+            profile=profile,
+            source=source,
+            default=0.0,
         )
         write_value = calc_undervolt_msr(plane, write_offset_mv)
         current_value = get_undervolt(plane)[plane]
@@ -1009,8 +1119,12 @@ def calc_icc_max_amp(msr_value):
 
 
 def get_configured_power_profiles(config):
-    """Return the AC/BATTERY power profiles present in the config file."""
-    return [profile for profile in POWER_PROFILES if profile in config]
+    """Return configured source, PPD, and composite power profiles."""
+    profiles = [profile for profile in POWER_PROFILES if profile in config]
+    for section in config.sections():
+        if section.startswith(('PERFORMANCE.', 'BALANCED.', 'POWER_SAVER.')) and section not in profiles:
+            profiles.append(section)
+    return profiles
 
 
 def get_update_rate(config, power_source):
@@ -1041,27 +1155,30 @@ def get_icc_max(plane=None, convert=False):
     return out
 
 
-def set_icc_max(config, source=None):
+def set_icc_max(config, source=None, profile=None):
     """Apply configured IccMax planes transactionally with persistent recovery."""
     if 'ICCMAX' in UNSUPPORTED_FEATURES:
         return
-    source = source or power['source']
-    section = f'ICCMAX.{source}'
+    source = source or power.get('source') or 'AC'
+    profile = profile or source
 
     requested = {}
     for plane in CURRENT_PLANES:
-        try:
-            write_current_amp = config.getfloat(
-                section,
-                plane,
-                fallback=config.getfloat('ICCMAX', plane, fallback=-1.0),
-            )
-        except (configparser.NoSectionError, configparser.NoOptionError):
-            continue
-        if write_current_amp <= 0:
-            if any(config.getfloat(key, plane, fallback=-1.0) > 0 for key in ICCMAX_KEYS):
+        write_current_amp = _get_profiled_float(
+            config,
+            'ICCMAX',
+            plane,
+            profile=profile,
+            source=source,
+            default=-1.0,
+        )
+        if write_current_amp is None or write_current_amp <= 0:
+            if any(
+                config.getfloat(section, plane, fallback=-1.0) > 0
+                for section in get_configured_control_sections(config, 'ICCMAX')
+            ):
                 warning(
-                    f'IccMax {plane:s} is not configured for the {source:s} profile: '
+                    f'IccMax {plane:s} is not configured for the {profile:s} profile: '
                     'leaving it untouched.'
                 )
             continue
@@ -1533,12 +1650,14 @@ def set_hwp(performance_mode):
     set_hwp_epp(HWP_PERFORMANCE_VALUE if performance_mode else HWP_DEFAULT_VALUE)
 
 
-def _hwp_epp(config, source=None):
+def _hwp_epp(config, source=None, profile=None):
     source = source or power.get('source')
-    if source not in POWER_PROFILES:
+    profile = profile or source
+    section = profile if profile in config else source
+    if section not in config:
         return None
 
-    epp = config.getint(source, 'HWP_EPP', fallback=None) if source in config else None
+    epp = config.getint(section, 'HWP_EPP', fallback=None)
     if epp is not None:
         return epp
 
@@ -1548,11 +1667,13 @@ def _hwp_epp(config, source=None):
     return HWP_PERFORMANCE_VALUE if legacy and source == 'AC' else HWP_DEFAULT_VALUE
 
 
-def _turbo_setting(config, source=None):
+def _turbo_setting(config, source=None, profile=None):
     source = source or power.get('source')
-    if source not in POWER_PROFILES or source not in config:
+    profile = profile or source
+    section = profile if profile in config else source
+    if section not in config:
         return None
-    disable = config.getboolean(source, 'Disable_Turbo', fallback=None)
+    disable = config.getboolean(section, 'Disable_Turbo', fallback=None)
     return None if disable is None else not disable
 
 
@@ -1587,22 +1708,19 @@ def _hwp_should_apply_event(config, source=None):
     return _hwp_has_explicit_epp(config, source) or _legacy_hwp_enabled(config)
 
 
-def _bdprochot_setting(config, source=None):
-    """Return explicit desired BD PROCHOT state while preserving legacy semantics.
-
-    BDPROCHOT_Enabled is the reversible profile control. The historical
-    Disable_BDPROCHOT option remains one-way: True disables; False/absent means
-    leave the current hardware state untouched.
-    """
+def _bdprochot_setting(config, source=None, profile=None):
+    """Return explicit desired BD PROCHOT state while preserving legacy semantics."""
     source = source or power.get('source')
-    if source not in POWER_PROFILES or source not in config:
+    profile = profile or source
+    section = profile if profile in config else source
+    if section not in config:
         return None
 
-    explicit = config.getboolean(source, 'BDPROCHOT_Enabled', fallback=None)
+    explicit = config.getboolean(section, 'BDPROCHOT_Enabled', fallback=None)
     if explicit is not None:
         return explicit
 
-    legacy_disable = config.getboolean(source, 'Disable_BDPROCHOT', fallback=None)
+    legacy_disable = config.getboolean(section, 'Disable_BDPROCHOT', fallback=None)
     if legacy_disable:
         return False
     return None
@@ -1955,30 +2073,32 @@ def apply_runtime_profile(
     regs,
     power_source,
     *,
+    profile=None,
     mmio_powercap=None,
     mchbar_mmio=None,
     apply_mailbox=False,
     apply_hwp=False,
 ):
-    """Apply one internally consistent power profile while hardware_lock is held."""
+    """Apply one internally consistent source/PPD profile while hardware_lock is held."""
+    effective_profile = profile or power_source
     if apply_mailbox:
-        undervolt(config, source=power_source)
-        set_icc_max(config, source=power_source)
+        undervolt(config, source=power_source, profile=effective_profile)
+        set_icc_max(config, source=power_source, profile=effective_profile)
 
+    reg_profile = effective_profile if regs is not None and effective_profile in regs else power_source
     if regs is not None:
         mmio_powercap, mchbar_mmio = apply_profile_registers(
             regs,
-            power_source,
+            reg_profile,
             mmio_powercap=mmio_powercap,
             mchbar_mmio=mchbar_mmio,
         )
 
-    set_bdprochot(_bdprochot_setting(config, power_source))
-    set_turbo(_turbo_setting(config, power_source))
+    set_bdprochot(_bdprochot_setting(config, power_source, effective_profile))
+    set_turbo(_turbo_setting(config, power_source, effective_profile))
     if apply_hwp:
-        set_hwp_epp(_hwp_epp(config, power_source))
+        set_hwp_epp(_hwp_epp(config, power_source, effective_profile))
     return mmio_powercap, mchbar_mmio
-
 
 def power_thread(state, exit_event):
     """Crash-loud wrapper for _power_thread: an uncaught exception (or a
@@ -1995,10 +2115,10 @@ def power_thread(state, exit_event):
 
 
 def _power_thread(state, exit_event):
-    """Daemon main loop: periodically (re-)apply throttling MSRs."""
+    """Daemon main loop: periodically (re-)apply throttling profiles."""
     config, regs = state['config'], state['regs']
     mchbar_mmio = None
-    has_tpl = any('MSR_PKG_POWER_LIMIT' in regs.get(profile, {}) for profile in POWER_PROFILES)
+    has_tpl = any('MSR_PKG_POWER_LIMIT' in regs.get(profile, {}) for profile in get_configured_power_profiles(config))
     mmio_powercap = find_mmio_package_zone() if has_tpl else None
     if has_tpl:
         pkg_baseline = readmsr('MSR_PKG_POWER_LIMIT', cpu=0)
@@ -2009,13 +2129,18 @@ def _power_thread(state, exit_event):
         log('[I] Direct MCHBAR package-power mirror passed MMIO==MSR preflight.')
 
     next_hwp_write = 0
-    applied_source = power['source']
+    applied_source = None
+    applied_profile = None
     last_config_write_time = (
         get_config_write_time() if config.getboolean('GENERAL', 'Autoreload', fallback=False) else None
     )
     while not exit_event.is_set():
+        with power_wake_condition:
+            profile_wake_event.clear()
+        if exit_event.is_set():
+            break
+
         config_reloaded = False
-        # Reload config on changes (unless it's deleted)
         if config.getboolean('GENERAL', 'Autoreload', fallback=False):
             config_write_time = get_config_write_time()
             if config_write_time and last_config_write_time != config_write_time:
@@ -2026,21 +2151,23 @@ def _power_thread(state, exit_event):
                     config, regs = new_config, new_regs
                 config_reloaded = True
 
-        # Switch back to sysfs polling and publish the source atomically.
         if power['method'] == 'polling':
             polled_source = 'BATTERY' if is_on_battery(config) else 'AC'
             with config_lock:
                 power['source'] = polled_source
 
-        # Snapshot the source under the same publication lock used by D-Bus.
         with config_lock:
             power_source = power['source']
+            ppd_profile = power.get('ppd_profile')
+            reapply_pending = bool(power.get('reapply_pending'))
+            power['reapply_pending'] = False
+        effective_profile = resolve_effective_profile(config, source=power_source, ppd_profile=ppd_profile)
 
-        # Reconcile privileged TPL backends immediately after reload, even when
-        # the new config disables the daemon. This shrinks privileges before
-        # the Enabled=False write barrier continues the loop.
         if config_reloaded:
-            has_tpl = any('MSR_PKG_POWER_LIMIT' in regs.get(profile, {}) for profile in POWER_PROFILES)
+            has_tpl = any(
+                'MSR_PKG_POWER_LIMIT' in regs.get(profile, {})
+                for profile in get_configured_power_profiles(config)
+            )
             if not has_tpl:
                 mmio_powercap = None
                 if mchbar_mmio is not None:
@@ -2053,51 +2180,59 @@ def _power_thread(state, exit_event):
                     pkg_baseline = readmsr('MSR_PKG_POWER_LIMIT', cpu=0)
                     mchbar_mmio = open_mchbar_power_limit_mmio(expected_msr=pkg_baseline)
 
-        # Enabled=False is a hard write barrier, including the iteration that
-        # observes an enabled -> disabled autoreload transition.
         if not config_is_enabled(config):
             applied_source = power_source
-            exit_event.wait(get_update_rate(config, power_source))
+            applied_profile = effective_profile
+            _wait_for_power_event(exit_event, get_update_rate(config, effective_profile))
             continue
 
-        # log thermal status
         if args.debug:
             thermal_status = get_reset_thermal_status()
             for index, core_thermal_status in enumerate(thermal_status):
                 for key, value in core_thermal_status.items():
                     log(f'[D] core {index} thermal status: {key.replace("_", " ")} = {value}')
 
-        source_changed = power_source != applied_source
-        if source_changed:
-            log(f'[I] Power source changed: {applied_source:s} -> {power_source:s}')
+        profile_changed = (
+            power_source != applied_source
+            or effective_profile != applied_profile
+            or reapply_pending
+            or config_reloaded
+        )
+        if profile_changed:
+            log(
+                f'[I] Profile active: {effective_profile:s} '
+                f'(Source: {power_source:s}, PPD: {ppd_profile or "None"})'
+            )
 
-        hwp_epp = _hwp_epp(config, power_source)
+        hwp_epp = _hwp_epp(config, power_source, effective_profile)
         event_hwp_due = hwp_epp is not None and (
-            config_reloaded or (source_changed and _hwp_should_apply_event(config, power_source))
+            profile_changed and _hwp_should_apply_event(config, effective_profile)
         )
         periodic_hwp_due = (
             hwp_epp is not None
-            and _hwp_should_reassert(config, power_source)
+            and _hwp_should_reassert(config, effective_profile)
             and next_hwp_write <= time()
         )
         hwp_due = event_hwp_due or periodic_hwp_due
+
         with hardware_lock:
             mmio_powercap, mchbar_mmio = apply_runtime_profile(
                 config,
                 regs,
                 power_source,
+                profile=effective_profile,
                 mmio_powercap=mmio_powercap,
                 mchbar_mmio=mchbar_mmio,
-                apply_mailbox=source_changed or config_reloaded,
+                apply_mailbox=profile_changed,
                 apply_hwp=hwp_due,
             )
+
         applied_source = power_source
+        applied_profile = effective_profile
         if hwp_due:
             next_hwp_write = time() + HWP_INTERVAL
 
-        wait_t = get_update_rate(config, power_source)
-        exit_event.wait(wait_t)
-
+        _wait_for_power_event(exit_event, get_update_rate(config, effective_profile))
 
 def check_kernel():
     """Verify we run as root and that the kernel exposes MSR/devmem."""
@@ -2445,6 +2580,7 @@ def main():
         pass
     finally:
         exit_event.set()
+        _signal_power_wake()
         thread.join(timeout=1)
         if monitor_thread is not None:
             monitor_thread.join(timeout=0.1)
