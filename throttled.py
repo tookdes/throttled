@@ -1771,32 +1771,53 @@ def check_cpu():
         fatal(f'Unable to identify CPU model: {e}')
 
 
-def test_msr_rw_capabilities():
-    """Probe optional MSR features and mark unavailable ones as such."""
+def _has_configured_control(config, sections):
+    return config is not None and any(section in config for section in sections)
+
+
+def _hwp_is_configured(config):
+    if config is None:
+        return True
+    return any(
+        profile in config and config.has_option(profile, 'HWP_Mode')
+        for profile in get_configured_power_profiles(config)
+    )
+
+
+def test_msr_rw_capabilities(config=None):
+    """Probe only controls that the active configuration will actually use."""
     global TESTMSR
     TESTMSR = True
     try:
-        try:
-            log('[I] Testing if undervolt is supported...')
-            get_undervolt()
-        except (IOError, OSError):
-            warning('Undervolt seems not to be supported by your system, disabling.')
-            UNSUPPORTED_FEATURES.append('UNDERVOLT')
+        if config is None or _has_configured_control(config, UNDERVOLT_KEYS):
+            try:
+                log('[I] Testing if undervolt is supported...')
+                get_undervolt()
+            except (IOError, OSError):
+                warning('Undervolt seems not to be supported by your system, disabling.')
+                UNSUPPORTED_FEATURES.append('UNDERVOLT')
+        else:
+            log('[I] Undervolt is not configured; OC mailbox capability probe skipped.')
 
-        try:
-            log('[I] Testing if IccMax is supported...')
-            get_icc_max()
-        except (IOError, OSError):
-            warning('IccMax seems not to be supported by your system, disabling.')
-            UNSUPPORTED_FEATURES.append('ICCMAX')
+        if config is None or _has_configured_control(config, ICCMAX_KEYS):
+            try:
+                log('[I] Testing if IccMax is supported...')
+                get_icc_max()
+            except (IOError, OSError):
+                warning('IccMax seems not to be supported by your system, disabling.')
+                UNSUPPORTED_FEATURES.append('ICCMAX')
+        else:
+            log('[I] IccMax is not configured; OC mailbox capability probe skipped.')
 
-        try:
-            log('[I] Testing if HWP is supported...')
-            cur_val = readmsr('IA32_HWP_REQUEST', cpu=0)
-            writemsr('IA32_HWP_REQUEST', cur_val, cpu=0)
-        except (IOError, OSError):
-            warning('HWP seems not to be supported by your system, disabling.')
-            UNSUPPORTED_FEATURES.append('HWP')
+        if _hwp_is_configured(config):
+            try:
+                log('[I] Testing if HWP is supported...')
+                if not (readmsr('IA32_PM_ENABLE', 0, 0, cpu=0) & 1):
+                    raise OSError('HWP/Speed Shift is disabled')
+                readmsr('IA32_HWP_REQUEST', cpu=0)
+            except (IOError, OSError):
+                warning('HWP seems not to be supported/enabled by your system, disabling.')
+                UNSUPPORTED_FEATURES.append('HWP')
 
         if args.monitor is not None:
             for domain, msr in tuple(MONITOR_POWER_DOMAINS.items()):
@@ -1933,7 +1954,7 @@ def main():
 
     set_msr_allow_writes()
 
-    test_msr_rw_capabilities()
+    test_msr_rw_capabilities(config)
 
     power['source'] = 'BATTERY' if is_on_battery(config) else 'AC'
 
