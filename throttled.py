@@ -1687,7 +1687,7 @@ def _hwp_mode(config):
 
 def _hwp_has_explicit_epp(config, source=None):
     source = source or power.get('source')
-    return source in POWER_PROFILES and source in config and config.has_option(source, 'HWP_EPP')
+    return source in config and config.has_option(source, 'HWP_EPP')
 
 
 def _legacy_hwp_enabled(config):
