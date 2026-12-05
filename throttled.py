@@ -275,6 +275,7 @@ MCHBAR_ADDRESS_MASKS_BY_PCI_DEVICE = {
     0x3EC4: MCHBAR_ADDRESS_MASK_39_15,
     # Coffee Lake/Whiskey Lake-U (HP EliteBook 830 G6, etc.)
     0x3E34: MCHBAR_ADDRESS_MASK_39_15,
+    0x3E35: MCHBAR_ADDRESS_MASK_39_15,
     # Comet Lake-H (Intel doc 615212; coreboot PCI_DID_INTEL_CML_H).
     0x9B54: MCHBAR_ADDRESS_MASK_39_15,
     # Comet Lake-U (Intel doc 615229; coreboot PCI_DID_INTEL_CML_U).
