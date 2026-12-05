@@ -1216,7 +1216,7 @@ def build_parser():
     speedstep.add_argument("state", type=parse_on_off, metavar="on|off")
     speedstep.set_defaults(handler=command_speedstep)
 
-    clock_mod = sub.add_parser("clock-mod", help="force clock modulation to 100% duty cycle")
+    clock_mod = sub.add_parser("clock-mod", help="force clock modulation to 100%% duty cycle")
     clock_mod.set_defaults(handler=command_clock_mod)
 
     ratio = sub.add_parser("turbo-ratio", help="set per-active-core Turbo Ratio Limit bytes")
