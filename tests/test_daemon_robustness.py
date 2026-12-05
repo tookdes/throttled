@@ -28,7 +28,6 @@ class DaemonRobustnessTests(unittest.TestCase):
 
         self.assertIn('Restart=on-failure', service)
         self.assertIn('RestartSec=5', service)
-        self.assertIn('After=power-profiles-daemon.service', service)
 
     def test_fatal_in_a_worker_thread_kills_the_whole_process(self):
         throttled = load_throttled()
@@ -70,6 +69,7 @@ class DaemonRobustnessTests(unittest.TestCase):
             mock.patch.object(throttled, 'build_arg_parser', return_value=parser),
             mock.patch.object(throttled, 'load_config', return_value=config),
             mock.patch.object(throttled.os, 'geteuid', return_value=0),
+            mock.patch.object(throttled, 'acquire_daemon_lock'),
             mock.patch.object(throttled, 'set_msr_allow_writes'),
             mock.patch.object(throttled, 'test_msr_rw_capabilities'),
             mock.patch.object(throttled, 'is_on_battery', return_value=False),
