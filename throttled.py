@@ -922,9 +922,20 @@ def _control_section_candidates(prefix, profile=None, source=None):
 
 
 def _get_profiled_float(config, prefix, option, profile=None, source=None, default=None):
+    """Resolve an explicit control option without letting [DEFAULT] short-circuit precedence."""
+    saw_matching_section = False
+    option_key = config.optionxform(option)
     for section in _control_section_candidates(prefix, profile=profile, source=source):
-        if section in config and config.has_option(section, option):
+        if section not in config:
+            continue
+        saw_matching_section = True
+        if option_key in config._sections.get(section, {}):
             return config.getfloat(section, option)
+
+    # Preserve ConfigParser DEFAULT inheritance only when some relevant control
+    # section exists; DEFAULT alone must never activate a hardware control.
+    if saw_matching_section and option_key in config.defaults():
+        return config.getfloat(config.default_section, option)
     return default
 
 
@@ -1624,6 +1635,7 @@ def _power_thread(state, exit_event):
             power_source != applied_source
             or effective_profile != applied_profile
             or reapply_pending
+            or config_reloaded
         )
         if profile_changed:
             log(f'[I] Profile active: {effective_profile:s} (Source: {power_source:s}, PPD: {ppd_profile or "None"})')
