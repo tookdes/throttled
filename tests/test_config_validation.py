@@ -266,6 +266,8 @@ class ConfigValidationTests(unittest.TestCase):
             ('GENERAL', 'Enabled'),
             ('GENERAL', 'Autoreload'),
             ('AC', 'HWP_Mode'),
+            ('BATTERY', 'HWP_Mode'),
+            ('PERFORMANCE', 'HWP_Mode'),
             ('AC', 'Disable_BDPROCHOT'),
             ('BATTERY', 'Disable_BDPROCHOT'),
         )
@@ -278,10 +280,13 @@ class ConfigValidationTests(unittest.TestCase):
                     f'Enabled: {"invalid" if option == "Enabled" else "True"}\n'
                     f'Autoreload: {"invalid" if option == "Autoreload" else "False"}\n'
                     '[AC]\nUpdate_Rate_s: 5\n'
-                    f'HWP_Mode: {"invalid" if option == "HWP_Mode" else "False"}\n'
+                    f'HWP_Mode: {"invalid" if section == "AC" and option == "HWP_Mode" else "False"}\n'
                     f'Disable_BDPROCHOT: {"invalid" if section == "AC" and option == "Disable_BDPROCHOT" else "False"}\n'
                     '[BATTERY]\nUpdate_Rate_s: 5\n'
-                    f'Disable_BDPROCHOT: {"invalid" if section == "BATTERY" else "False"}\n'
+                    f'HWP_Mode: {"invalid" if section == "BATTERY" and option == "HWP_Mode" else "False"}\n'
+                    f'Disable_BDPROCHOT: {"invalid" if section == "BATTERY" and option == "Disable_BDPROCHOT" else "False"}\n'
+                    '[PERFORMANCE]\nUpdate_Rate_s: 2\n'
+                    f'HWP_Mode: {"invalid" if section == "PERFORMANCE" and option == "HWP_Mode" else "False"}\n'
                 )
                 stderr = io.StringIO()
 
@@ -666,6 +671,25 @@ class ConfigValidationTests(unittest.TestCase):
             ),
             0.0,
         )
+    def test_loader_validates_composite_undervolt_and_iccmax_sections(self):
+        throttled = load_throttled()
+        throttled.args.config = self.write_config(
+            '[GENERAL]\nEnabled: True\n'
+            '[AC]\nUpdate_Rate_s: 5\n'
+            '[PERFORMANCE.BATTERY]\nUpdate_Rate_s: 5\n'
+            '[UNDERVOLT.PERFORMANCE.BATTERY]\nCORE: -50\nCACHE: bad\n'
+            '[ICCMAX.PERFORMANCE.BATTERY]\nCORE: 100\nCACHE: huge\n'
+        )
+
+        with mock.patch.object(throttled, 'warning') as warning:
+            config = throttled.load_config()
+
+        self.assertFalse(config.has_option('UNDERVOLT.PERFORMANCE.BATTERY', 'CACHE'))
+        self.assertFalse(config.has_option('ICCMAX.PERFORMANCE.BATTERY', 'CACHE'))
+        messages = [call.args[0] for call in warning.call_args_list]
+        self.assertTrue(any('UNDERVOLT.PERFORMANCE.BATTERY' in message for message in messages))
+        self.assertTrue(any('ICCMAX.PERFORMANCE.BATTERY' in message for message in messages))
+
     def test_loader_removes_masked_power_limits_from_both_layers(self):
         throttled = load_throttled()
         throttled.args.config = self.write_config(
