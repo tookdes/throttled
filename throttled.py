@@ -1557,14 +1557,30 @@ def _power_thread(state, exit_event):
         get_config_write_time() if config.getboolean('GENERAL', 'Autoreload', fallback=False) else None
     )
     while not exit_event.is_set():
+        config_reloaded = False
         # Reload config on changes (unless it's deleted)
         if config.getboolean('GENERAL', 'Autoreload', fallback=False):
             config_write_time = get_config_write_time()
             if config_write_time and last_config_write_time != config_write_time:
                 last_config_write_time = config_write_time
+                new_config, new_regs = reload_config()
                 with config_lock:
-                    state['config'], state['regs'] = reload_config()
-                config, regs = state['config'], state['regs']
+                    state['config'], state['regs'] = new_config, new_regs
+                    config, regs = new_config, new_regs
+                config_reloaded = True
+
+        if config_reloaded:
+            has_tpl = any(
+                'MSR_PKG_POWER_LIMIT' in regs.get(profile, {})
+                for profile in get_configured_power_profiles(config)
+            )
+            if not has_tpl:
+                if mchbar_mmio is not None:
+                    mchbar_mmio.close()
+                    mchbar_mmio = None
+            elif mchbar_mmio is None:
+                pkg_baseline = readmsr('MSR_PKG_POWER_LIMIT', cpu=0)
+                mchbar_mmio = open_mchbar_power_limit_mmio(pkg_baseline)
 
         # switch back to sysfs polling
         if power['method'] == 'polling':
