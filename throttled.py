@@ -1379,16 +1379,20 @@ def _profile_hwp_mode(config, profile, source):
     return None
 
 
-def set_disable_bdprochot():
-    """Clear bit 0 of MSR_POWER_CTL to disable BDPROCHOT."""
-    cur_val = readmsr('MSR_POWER_CTL', flatten=True)
-    new_val = cur_val & 0xFFFFFFFFFFFFFFFE
-
-    writemsr('MSR_POWER_CTL', new_val)
-    if args.debug:
-        read_value = readmsr('MSR_POWER_CTL', from_bit=0, to_bit=0)[0]
-        match = OK if read_value == 0 else ERR
-        log(f'[D] BDPROCHOT - write "{0:#02x}" - read "{read_value:#02x}" - match {match}')
+def set_bdprochot(enabled):
+    """RMW MSR_POWER_CTL[0] on each online CPU and verify the requested state."""
+    if enabled not in (True, False):
+        return
+    mask = 1
+    for addr in _ensure_msr_module():
+        cpu = int(os.path.basename(os.path.dirname(addr)))
+        current = readmsr('MSR_POWER_CTL', cpu=cpu)
+        target = (current | mask) if enabled else (current & ~mask)
+        if target != current:
+            writemsr('MSR_POWER_CTL', target, cpu=cpu)
+        readback = readmsr('MSR_POWER_CTL', cpu=cpu)
+        if bool(readback & mask) != enabled:
+            raise OSError(f'BD PROCHOT verify failed on CPU {cpu:d}.')
 
 
 def get_config_write_time():
@@ -1614,14 +1618,14 @@ def _power_thread(state, exit_event):
                     warning(f'Unable to write MCHBAR package power limits ({e}); disabling only MMIO writes.')
                     mchbar_mmio = None
 
-        # Disable BDPROCHOT
+        # Legacy Disable_BDPROCHOT is now reversible: False explicitly restores bit 0.
         disable_bdprochot = config.getboolean(
             effective_profile,
             'Disable_BDPROCHOT',
             fallback=config.getboolean(power_source, 'Disable_BDPROCHOT', fallback=None),
         )
-        if disable_bdprochot:
-            set_disable_bdprochot()
+        if disable_bdprochot is not None:
+            set_bdprochot(not disable_bdprochot)
 
         wait_t = get_update_rate(config, effective_profile)
         hwp_mode = _profile_hwp_mode(config, effective_profile, power_source)
