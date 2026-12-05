@@ -16,7 +16,7 @@ from datetime import datetime
 from errno import EACCES, EIO, ENOENT, EPERM
 from platform import uname
 from subprocess import check_output, CalledProcessError, PIPE
-from threading import Event, Lock, Thread, current_thread, main_thread
+from threading import Condition, Event, Lock, Thread, current_thread, main_thread
 from time import time
 
 from mmio import MMIO, MMIOError
@@ -58,6 +58,7 @@ power = {'source': None, 'method': 'polling', 'ppd_profile': None, 'reapply_pend
 # Serialize profile publication and provide an immediate wakeup path for AC/PPD/resume changes.
 config_lock = Lock()
 profile_wake_event = Event()
+power_wake_condition = Condition()
 MSR_DICT = {
     'MSR_PLATFORM_INFO': 0xCE,
     'MSR_OC_MAILBOX': 0x150,
@@ -565,6 +566,31 @@ def config_is_enabled(config):
     return config.getboolean('GENERAL', 'Enabled', fallback=False)
 
 
+def _signal_power_wake():
+    """Wake the power loop after a profile/source/resume/shutdown change."""
+    with power_wake_condition:
+        profile_wake_event.set()
+        power_wake_condition.notify_all()
+
+
+def _wait_for_power_event(exit_event, timeout):
+    """Wait for shutdown, a profile wake, or the periodic timeout.
+
+    The daemon always passes threading.Event. Event-like test doubles retain
+    their historical wait(timeout) contract so unit tests can stop after one
+    iteration without sleeping.
+    """
+    if not isinstance(exit_event, Event):
+        exit_event.wait(timeout)
+        return
+
+    with power_wake_condition:
+        power_wake_condition.wait_for(
+            lambda: exit_event.is_set() or profile_wake_event.is_set(),
+            timeout=timeout,
+        )
+
+
 def handle_sleep_prepare(sleeping, config_or_state):
     if sleeping:
         return
@@ -572,7 +598,7 @@ def handle_sleep_prepare(sleeping, config_or_state):
         config = _current_config(config_or_state)
         if config_is_enabled(config):
             power['reapply_pending'] = True
-            profile_wake_event.set()
+            _signal_power_wake()
 
 
 def ppd_to_config_section(profile_name):
@@ -623,7 +649,7 @@ def handle_ppd_properties_changed(if_name, changed, invalidated):
         new_profile = str(unwrap_dbus_value(changed['ActiveProfile']))
         with config_lock:
             power['ppd_profile'] = new_profile
-        profile_wake_event.set()
+        _signal_power_wake()
         log(f'[I] Power profile changed via PPD: {new_profile}')
 
 
@@ -632,7 +658,7 @@ def handle_ac_properties_changed(if_name, changed, invalidated):
         with config_lock:
             power['method'] = 'dbus'
             power['source'] = 'BATTERY' if bool(unwrap_dbus_value(changed['OnBattery'])) else 'AC'
-        profile_wake_event.set()
+        _signal_power_wake()
 
 
 def should_listen_for_resume(config):
@@ -717,7 +743,7 @@ async def _poll_ppd_profile(context):
             if last_profile is not None:
                 with config_lock:
                     power['ppd_profile'] = None
-                profile_wake_event.set()
+                _signal_power_wake()
                 last_profile = None
         await asyncio.sleep(2)
 
@@ -1319,14 +1345,15 @@ def set_uncore_ratio_limit(max_ratio, min_ratio):
     try:
         max_ratio = int(max_ratio)
         min_ratio = int(min_ratio)
-        if not 0 <= min_ratio <= max_ratio <= 0xFF:
-            raise ValueError('Uncore ratios must satisfy 0 <= min <= max <= 255.')
+        if not 0 <= min_ratio <= max_ratio <= 0x7F:
+            raise ValueError('Uncore ratios must satisfy 0 <= min <= max <= 127.')
+        field_mask = 0x7F7F
         current = readmsr('MSR_UNCORE_RATIO_LIMIT', cpu=0)
-        target = (current & ~0xFFFF) | (min_ratio << 8) | max_ratio
+        target = (current & ~field_mask) | (min_ratio << 8) | max_ratio
         if target != current:
             writemsr('MSR_UNCORE_RATIO_LIMIT', target, cpu=0)
             readback = readmsr('MSR_UNCORE_RATIO_LIMIT', cpu=0)
-            if (readback & 0xFFFF) != (target & 0xFFFF):
+            if (readback & field_mask) != (target & field_mask):
                 raise OSError('Uncore ratio verify failed.')
         return True
     except (OSError, ValueError) as exc:
@@ -1556,6 +1583,14 @@ def _power_thread(state, exit_event):
         get_config_write_time() if config.getboolean('GENERAL', 'Autoreload', fallback=False) else None
     )
     while not exit_event.is_set():
+        # Consume only wakeups whose state is about to be observed. New wakeups
+        # arriving during this iteration remain set and make the wait return
+        # immediately instead of being lost to a post-wait clear().
+        with power_wake_condition:
+            profile_wake_event.clear()
+        if exit_event.is_set():
+            break
+
         config_reloaded = False
         # Reload config on changes (unless it's deleted)
         if config.getboolean('GENERAL', 'Autoreload', fallback=False):
@@ -1598,8 +1633,7 @@ def _power_thread(state, exit_event):
         if not config_is_enabled(config):
             applied_source = power_source
             applied_profile = effective_profile
-            profile_wake_event.wait(get_update_rate(config, effective_profile))
-            profile_wake_event.clear()
+            _wait_for_power_event(exit_event, get_update_rate(config, effective_profile))
             continue
 
         # log thermal status
@@ -1710,8 +1744,7 @@ def _power_thread(state, exit_event):
             set_hwp(hwp_mode)
             next_hwp_write = time() + HWP_INTERVAL
 
-        profile_wake_event.wait(wait_t)
-        profile_wake_event.clear()
+        _wait_for_power_event(exit_event, wait_t)
 
 
 def check_kernel():
@@ -2006,7 +2039,7 @@ def main():
         pass
     finally:
         exit_event.set()
-        profile_wake_event.set()
+        _signal_power_wake()
         thread.join(timeout=1)
         if monitor_thread is not None:
             monitor_thread.join(timeout=0.1)

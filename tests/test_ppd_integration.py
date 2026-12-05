@@ -1,11 +1,14 @@
 import unittest
 from configparser import ConfigParser
+from types import SimpleNamespace
 
 import throttled
 
 
 class PowerProfilesDaemonIntegrationTests(unittest.TestCase):
     def setUp(self):
+        throttled.args = SimpleNamespace(log=None, debug=False, config='/tmp/throttled.conf', monitor=None)
+        throttled.log_history.clear()
         self.config = ConfigParser()
         self.config.read_dict({
             'GENERAL': {'Enabled': 'True'},

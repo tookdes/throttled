@@ -96,7 +96,7 @@ class HWPPerCpuTests(unittest.TestCase):
         throttled = load_throttled()
         state = {
             'MSR_VR_CURRENT_CONFIG': 0x1234567800000088,
-            'MSR_UNCORE_RATIO_LIMIT': 0xAABBCCDDEEFF1020,
+            'MSR_UNCORE_RATIO_LIMIT': 0xAABBCCDDEEFF90A0,
         }
 
         def readmsr(msr, *args, cpu=None, **kwargs):
@@ -115,8 +115,8 @@ class HWPPerCpuTests(unittest.TestCase):
                 self.assertTrue(throttled.set_uncore_ratio_limit(30, 8))
 
         self.assertEqual(state['MSR_VR_CURRENT_CONFIG'] & ~0x1FFF, vr_before & ~0x1FFF)
-        self.assertEqual(state['MSR_UNCORE_RATIO_LIMIT'] & ~0xFFFF, uncore_before & ~0xFFFF)
-        self.assertEqual(state['MSR_UNCORE_RATIO_LIMIT'] & 0xFFFF, 0x081E)
+        self.assertEqual(state['MSR_UNCORE_RATIO_LIMIT'] & ~0x7F7F, uncore_before & ~0x7F7F)
+        self.assertEqual(state['MSR_UNCORE_RATIO_LIMIT'] & 0x7F7F, 0x081E)
 
 
     def test_writemsr_cpu_targets_one_msr_device(self):
