@@ -587,12 +587,12 @@ def config_is_enabled(config):
 
 
 def handle_sleep_prepare(sleeping, config_or_state):
-    if not sleeping:
-        with config_lock:
-            config = _current_config(config_or_state)
-            if config_is_enabled(config):
-                undervolt(config)
-                set_icc_max(config)
+    if sleeping:
+        return
+    with config_lock:
+        config = _current_config(config_or_state)
+        if config_is_enabled(config):
+            profile_wake_event.set()
 
 
 def ppd_to_config_section(profile_name):
@@ -641,23 +641,24 @@ def resolve_effective_profile(config, source=None, ppd_profile=None):
 def handle_ppd_properties_changed(if_name, changed, invalidated):
     if 'ActiveProfile' in changed:
         new_profile = str(unwrap_dbus_value(changed['ActiveProfile']))
-        power['ppd_profile'] = new_profile
+        with config_lock:
+            power['ppd_profile'] = new_profile
+        profile_wake_event.set()
         log(f'[I] Power profile changed via PPD: {new_profile}')
 
 
 def handle_ac_properties_changed(if_name, changed, invalidated):
     if "OnBattery" in changed:
-        power['method'] = 'dbus'
-        power['source'] = 'BATTERY' if bool(unwrap_dbus_value(changed['OnBattery'])) else 'AC'
+        with config_lock:
+            power['method'] = 'dbus'
+            power['source'] = 'BATTERY' if bool(unwrap_dbus_value(changed['OnBattery'])) else 'AC'
+        profile_wake_event.set()
 
 
 def should_listen_for_resume(config):
-    return config_is_enabled(config) and any(
-        config.getfloat(key, plane, fallback=0) != 0
-        for keys, planes in ((UNDERVOLT_KEYS, VOLTAGE_PLANES), (ICCMAX_KEYS, CURRENT_PLANES))
-        for key in keys
-        for plane in planes
-    )
+    # Any enabled profile may contain TPL/HWP/TCC/cTDP or mailbox controls that
+    # firmware rewrites over suspend, so wake the power thread after resume.
+    return config_is_enabled(config)
 
 
 async def setup_dbus_signal_handlers(config_or_state):
@@ -710,11 +711,45 @@ async def setup_dbus_signal_handlers(config_or_state):
         raise
 
 
+async def _poll_ppd_profile(context):
+    """Recover PPD integration after late start or daemon restart."""
+    bus = context['bus']
+    last_profile = power.get('ppd_profile')
+    while True:
+        try:
+            ppd_introspection = await bus.introspect(PPD_SERVICE, PPD_PATH)
+            ppd = bus.get_proxy_object(PPD_SERVICE, PPD_PATH, ppd_introspection)
+            properties = ppd.get_interface(DBUS_PROPERTIES_INTERFACE)
+            active = str(unwrap_dbus_value(await properties.call_get(PPD_INTERFACE, 'ActiveProfile')))
+            if active != last_profile:
+                handle_ppd_properties_changed(
+                    PPD_INTERFACE,
+                    {'ActiveProfile': active},
+                    [],
+                )
+                last_profile = active
+            context['ppd'] = ppd
+            context['ppd_properties'] = properties
+        except Exception:
+            if last_profile is not None:
+                with config_lock:
+                    power['ppd_profile'] = None
+                profile_wake_event.set()
+                last_profile = None
+        await asyncio.sleep(2)
+
+
 async def run_dbus_loop(config_or_state):
     context = await setup_dbus_signal_handlers(config_or_state)
+    ppd_task = asyncio.create_task(_poll_ppd_profile(context))
     try:
         await context['bus'].wait_for_disconnect()
     finally:
+        ppd_task.cancel()
+        try:
+            await ppd_task
+        except asyncio.CancelledError:
+            pass
         context['bus'].disconnect()
 
 
@@ -1365,15 +1400,12 @@ def get_config_write_time():
 
 
 def reload_config():
-    """Re-read the config and re-apply undervolt, IccMax and HWP settings."""
+    """Re-read config and compute a new register plan without touching hardware."""
     config = load_config()
     if not config_is_enabled(config):
         log('[I] Reloading changes.')
         return config, defaultdict(dict)
     regs = calc_reg_values(get_cpu_platform_info(), config)
-    undervolt(config)
-    set_icc_max(config)
-    set_hwp(_hwp_mode(config))
     log('[I] Reloading changes.')
     return config, regs
 
@@ -1506,9 +1538,10 @@ def _power_thread(state, exit_event):
         if power['method'] == 'polling':
             power['source'] = 'BATTERY' if is_on_battery(config) else 'AC'
 
-        # snapshot the power source and ppd profile once per iteration
-        power_source = power['source']
-        ppd_profile = power.get('ppd_profile')
+        # Snapshot source/profile under the publication lock.
+        with config_lock:
+            power_source = power['source']
+            ppd_profile = power.get('ppd_profile')
         effective_profile = resolve_effective_profile(config, source=power_source, ppd_profile=ppd_profile)
 
         # Enabled=False is a hard write barrier, including the iteration that
@@ -1516,7 +1549,8 @@ def _power_thread(state, exit_event):
         if not config_is_enabled(config):
             applied_source = power_source
             applied_profile = effective_profile
-            exit_event.wait(get_update_rate(config, effective_profile))
+            profile_wake_event.wait(get_update_rate(config, effective_profile))
+            profile_wake_event.clear()
             continue
 
         # log thermal status
@@ -1526,19 +1560,16 @@ def _power_thread(state, exit_event):
                 for key, value in core_thermal_status.items():
                     log(f'[D] core {index} thermal status: {key.replace("_", " ")} = {value}')
 
-        # re-apply the one-shot per-profile settings when the power source flips
-        if power_source != applied_source or effective_profile != applied_profile:
+        # Re-apply one-shot profile settings after source/PPD/resume wake.
+        profile_changed = power_source != applied_source or effective_profile != applied_profile
+        if profile_changed:
             log(f'[I] Profile active: {effective_profile:s} (Source: {power_source:s}, PPD: {ppd_profile or "None"})')
-            undervolt(config, source=effective_profile)
-            set_icc_max(config, source=effective_profile)
-            if config.getboolean(effective_profile, 'HWP_Mode', fallback=config.getboolean('AC', 'HWP_Mode', fallback=False)):
-                if power_source == 'AC' or 'BATTERY' not in effective_profile:
-                    next_hwp_write = 0
-                else:
-                    # restore the default energy/performance preference on battery
-                    set_hwp(False)
-            elif applied_source is not None and config.getboolean(applied_profile or applied_source, 'HWP_Mode', fallback=config.getboolean('AC', 'HWP_Mode', fallback=False)):
-                set_hwp(False)
+            undervolt(config, source=power_source, profile=effective_profile)
+            set_icc_max(config, source=power_source, profile=effective_profile)
+            hwp_mode = _profile_hwp_mode(config, effective_profile, power_source)
+            if hwp_mode is not None:
+                set_hwp(hwp_mode)
+                next_hwp_write = time() + HWP_INTERVAL
             applied_source = power_source
             applied_profile = effective_profile
 
@@ -1560,10 +1591,6 @@ def _power_thread(state, exit_event):
                 read_value = readmsr('MSR_CONFIG_TDP_CONTROL', 0, 1, flatten=True)
                 match = OK if write_value == read_value else ERR
                 log(f'[D] CONFIG_TDP_CONTROL - write {write_value:#x} - read {read_value:#x} - match {match}')
-
-        if config.getboolean(effective_profile, 'HWP_Mode', fallback=config.getboolean('AC', 'HWP_Mode', fallback=False)):
-            set_vr_current_config(175.0)
-            set_uncore_ratio_limit(32, 8)
 
         # set PL1/2 on MSR
         if 'MSR_PKG_POWER_LIMIT' in regs[reg_profile]:
@@ -1597,17 +1624,13 @@ def _power_thread(state, exit_event):
             set_disable_bdprochot()
 
         wait_t = get_update_rate(config, effective_profile)
-        enable_hwp_mode = config.getboolean(
-            effective_profile,
-            'HWP_Mode',
-            fallback=config.getboolean('AC', 'HWP_Mode', fallback=None),
-        )
-        # set HWP less frequently. Just to be safe since (e.g.) TLP might reset this value
-        if enable_hwp_mode and next_hwp_write <= time():
-            set_hwp(enable_hwp_mode)
+        hwp_mode = _profile_hwp_mode(config, effective_profile, power_source)
+        if hwp_mode is not None and next_hwp_write <= time():
+            set_hwp(hwp_mode)
             next_hwp_write = time() + HWP_INTERVAL
 
-        exit_event.wait(wait_t)
+        profile_wake_event.wait(wait_t)
+        profile_wake_event.clear()
 
 
 def check_kernel():
@@ -1852,10 +1875,7 @@ def main():
             log(f'[D] cpu platform info: {key.replace("_", " ")} = {value}')
     regs = calc_reg_values(platform_info, config)
 
-    undervolt(config)
-    set_icc_max(config)
-    set_hwp(_hwp_mode(config))
-
+    # Hardware is first applied by the power thread as one coherent profile.
     state = {'config': config, 'regs': regs}
 
     exit_event = Event()
@@ -1877,6 +1897,7 @@ def main():
         pass
     finally:
         exit_event.set()
+        profile_wake_event.set()
         thread.join(timeout=1)
         if monitor_thread is not None:
             monitor_thread.join(timeout=0.1)
