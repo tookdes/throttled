@@ -55,8 +55,9 @@ ICCMAX_KEYS = (
     'ICCMAX.POWER_SAVER',
 )
 power = {'source': None, 'method': 'polling', 'ppd_profile': None}
-# serializes config publication with the resume callback's read-then-write
+# Serialize profile publication and provide an immediate wakeup path for AC/PPD/resume changes.
 config_lock = Lock()
+profile_wake_event = Event()
 MSR_DICT = {
     'MSR_PLATFORM_INFO': 0xCE,
     'MSR_OC_MAILBOX': 0x150,
@@ -72,6 +73,8 @@ MSR_DICT = {
     'MSR_PP1_ENERGY_STATUS': 0x641,
     'MSR_UNCORE_RATIO_LIMIT': 0x620,
     'MSR_CONFIG_TDP_CONTROL': 0x64B,
+    'IA32_PM_ENABLE': 0x770,
+    'IA32_HWP_REQUEST_PKG': 0x772,
     'IA32_HWP_REQUEST': 0x774,
 }
 
@@ -1209,64 +1212,101 @@ def calc_reg_values(platform_info, config):
     return regs
 
 
-def set_vr_current_config(amps=175.0):
-    """Raise MSR_VR_CURRENT_CONFIG (0x601) electrical current ceiling.
+def set_vr_current_config(amps):
+    """RMW only the documented 13-bit current field on package CPU0.
 
-    HP 830 G6 firmware locks the OC mailbox IccMax (CACHE stays at 6 A).
-    The actual turbo clip on this platform is bits 12:0 of MSR 0x601
-    (quarter-amperes). Factory value 0x88 (~34 A) pins the package at
-    ~1.7 GHz; raising it restores 3.4–4.0 GHz turbo.
+    This is no longer called implicitly by HWP/performance profiles. It exists
+    only for future explicit, model-gated configuration.
     """
     try:
-        field = int(float(amps) * 4) & 0x1FFF
-        writemsr('MSR_VR_CURRENT_CONFIG', field)
-        if args.debug:
-            read_value = readmsr('MSR_VR_CURRENT_CONFIG', flatten=True)
-            log(f'[D] VR_CURRENT_CONFIG - write {field:#x} ({amps:.0f} A) - read {read_value:#x}')
-    except (OSError, ValueError) as e:
-        warning(f'Unable to write MSR_VR_CURRENT_CONFIG ({e}).')
+        field = int(float(amps) * 4)
+        if not 0 <= field <= 0x1FFF:
+            raise ValueError(f'VR current {amps!r} A does not fit the 13-bit quarter-amp field.')
+        current = readmsr('MSR_VR_CURRENT_CONFIG', cpu=0)
+        if (current >> 31) & 1:
+            warning('MSR_VR_CURRENT_CONFIG is locked; refusing to change its current field.')
+            return False
+        target = (current & ~0x1FFF) | field
+        if target != current:
+            writemsr('MSR_VR_CURRENT_CONFIG', target, cpu=0)
+            readback = readmsr('MSR_VR_CURRENT_CONFIG', cpu=0)
+            if (readback & 0x1FFF) != field:
+                raise OSError(
+                    f'VR current verify failed: wrote 0x{field:x}, read 0x{readback & 0x1FFF:x}'
+                )
+        return True
+    except (OSError, ValueError) as exc:
+        warning(f'Unable to update MSR_VR_CURRENT_CONFIG safely ({exc}).')
+        return False
 
 
-def set_uncore_ratio_limit(max_ratio=32, min_ratio=8):
-    """Cap Ring/Uncore ratio so CACHE current does not clip core turbo."""
+def set_uncore_ratio_limit(max_ratio, min_ratio):
+    """RMW only max/min ratio bytes on package CPU0.
+
+    The daemon no longer calls this automatically; ratios must eventually be
+    exposed as explicit, model-gated configuration before use.
+    """
     try:
-        writemsr('MSR_UNCORE_RATIO_LIMIT', (int(min_ratio) << 8) | int(max_ratio))
-    except OSError as e:
-        warning(f'Unable to write MSR_UNCORE_RATIO_LIMIT ({e}).')
+        max_ratio = int(max_ratio)
+        min_ratio = int(min_ratio)
+        if not 0 <= min_ratio <= max_ratio <= 0xFF:
+            raise ValueError('Uncore ratios must satisfy 0 <= min <= max <= 255.')
+        current = readmsr('MSR_UNCORE_RATIO_LIMIT', cpu=0)
+        target = (current & ~0xFFFF) | (min_ratio << 8) | max_ratio
+        if target != current:
+            writemsr('MSR_UNCORE_RATIO_LIMIT', target, cpu=0)
+            readback = readmsr('MSR_UNCORE_RATIO_LIMIT', cpu=0)
+            if (readback & 0xFFFF) != (target & 0xFFFF):
+                raise OSError('Uncore ratio verify failed.')
+        return True
+    except (OSError, ValueError) as exc:
+        warning(f'Unable to update MSR_UNCORE_RATIO_LIMIT safely ({exc}).')
+        return False
 
 
 def set_hwp(performance_mode):
-    """Set the IA32_HWP_REQUEST energy/performance preference field and ratio bounds."""
-    set_sysfs_governor_and_epp(performance_mode)
+    """Manage only HWP EPP; preserve ratio/desired fields and package-control semantics."""
     if performance_mode not in (True, False) or 'HWP' in UNSUPPORTED_FEATURES:
         return
-    hwp_mode = 0x00 if performance_mode is True else HWP_DEFAULT_VALUE
-    min_ratio = 30 if performance_mode is True else 8
-    max_ratio = 46
+    if not (readmsr('IA32_PM_ENABLE', 0, 0, cpu=0) & 1):
+        warning('HWP/Speed Shift is disabled; skipping HWP profile write.')
+        return
 
-    if performance_mode is True:
-        set_uncore_ratio_limit(32, 8)
-        set_vr_current_config(175.0)
-
-    # a CPU that disappears mid-loop is fatal rather than falling back to a broadcast write
+    epp = HWP_PERFORMANCE_VALUE if performance_mode else HWP_DEFAULT_VALUE
+    epp_mask = 0xFF << 24
+    requests = []
+    package_control = False
     for addr in _ensure_msr_module():
         cpu = int(os.path.basename(os.path.dirname(addr)))
-        cur_val = readmsr('IA32_HWP_REQUEST', cpu=cpu)
-        # Low 8 bits: Minimum_Performance
-        # Bits 8-15: Maximum_Performance
-        # Bits 16-23: Desired_Performance (0 = autonomous)
-        # Bits 24-31: Energy_Performance_Preference
-        new_val = (cur_val & 0xFFFFFFFF00000000) | (hwp_mode << 24) | (max_ratio << 8) | min_ratio
-        writemsr('IA32_HWP_REQUEST', new_val, cpu=cpu)
-        if args.debug:
-            read_value = readmsr('IA32_HWP_REQUEST', from_bit=24, to_bit=31, cpu=cpu)
-            match = OK if hwp_mode == read_value else ERR
-            log(f'[D] HWP CPU {cpu:d} - write "{hwp_mode:#02x}" - read "{read_value:#x}" - match {match}')
+        current = readmsr('IA32_HWP_REQUEST', cpu=cpu)
+        requests.append((cpu, current))
+        package_control = package_control or bool((current >> 42) & 1)
+
+    if package_control:
+        current = readmsr('IA32_HWP_REQUEST_PKG', cpu=0)
+        target = (current & ~epp_mask) | (epp << 24)
+        if target != current:
+            writemsr('IA32_HWP_REQUEST_PKG', target, cpu=0)
+        readback = readmsr('IA32_HWP_REQUEST_PKG', cpu=0)
+        if ((readback >> 24) & 0xFF) != epp:
+            raise OSError('HWP package EPP verify failed.')
+
+    for cpu, current in requests:
+        target = (current & ~epp_mask) | (epp << 24)
+        if target != current:
+            writemsr('IA32_HWP_REQUEST', target, cpu=cpu)
+        readback = readmsr('IA32_HWP_REQUEST', cpu=cpu)
+        if ((readback >> 24) & 0xFF) != epp:
+            raise OSError(f'HWP EPP verify failed on CPU {cpu:d}.')
 
 
-
-def _hwp_mode(config):
-    return config.getboolean('AC', 'HWP_Mode', fallback=None) and power['source'] == 'AC'
+def _profile_hwp_mode(config, profile, source):
+    """Return only an explicitly configured profile/source HWP policy."""
+    if profile in config and config.has_option(profile, 'HWP_Mode'):
+        return config.getboolean(profile, 'HWP_Mode')
+    if source in config and config.has_option(source, 'HWP_Mode'):
+        return config.getboolean(source, 'HWP_Mode')
+    return None
 
 
 def set_disable_bdprochot():
