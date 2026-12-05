@@ -1490,6 +1490,39 @@ def read_mchbar_base():
     return None
 
 
+def open_mchbar_power_limit_mmio(expected_msr):
+    """Open direct package-power MCHBAR only after a true read-only equality preflight."""
+    if expected_msr is None:
+        return None
+    base = read_mchbar_base()
+    if base is None:
+        return None
+    address = base + MCHBAR_PACKAGE_POWER_LIMIT_OFFSET
+    try:
+        with MMIO(address, MCHBAR_PACKAGE_POWER_LIMIT_SIZE, readonly=True) as probe:
+            readonly_raw = probe.read64(0)
+        if readonly_raw != expected_msr:
+            warning(
+                f'Direct MCHBAR preflight mismatch: MMIO={readonly_raw:#x}, '
+                f'MSR={expected_msr:#x}; package power writes are disabled.'
+            )
+            return None
+
+        mapping = MMIO(address, MCHBAR_PACKAGE_POWER_LIMIT_SIZE)
+        rw_raw = mapping.read64(0)
+        if rw_raw != expected_msr:
+            warning(
+                f'Direct MCHBAR changed after read-only preflight: MMIO={rw_raw:#x}, '
+                f'MSR={expected_msr:#x}; package power writes are disabled.'
+            )
+            mapping.close()
+            return None
+        return mapping
+    except (MMIOError, OSError) as exc:
+        warning(f'Unable to open/read validated MCHBAR ({exc}); package power writes are disabled.')
+        return None
+
+
 def power_thread(state, exit_event):
     """Crash-loud wrapper for _power_thread: an uncaught exception (or a
     sys.exit() from a helper) would only kill this thread, leaving a zombie
@@ -1507,20 +1540,14 @@ def power_thread(state, exit_event):
 def _power_thread(state, exit_event):
     """Daemon main loop: periodically (re-)apply throttling MSRs."""
     config, regs = state['config'], state['regs']
-    mchbar_base = read_mchbar_base()
     mchbar_mmio = None
-    if mchbar_base is not None:
-        try:
-            mchbar_mmio = MMIO(
-                mchbar_base + MCHBAR_PACKAGE_POWER_LIMIT_OFFSET,
-                MCHBAR_PACKAGE_POWER_LIMIT_SIZE,
-            )
-        except MMIOError:
-            warning('Unable to open /dev/mem. MMIO package power-limit writes are disabled.')
-            warning(
-                'Check CONFIG_DEVMEM=y and that kernel lockdown is disabled '
-                '(CONFIG_IO_STRICT_DEVMEM can also block this region).'
-            )
+    has_tpl = any(
+        'MSR_PKG_POWER_LIMIT' in regs.get(profile, {})
+        for profile in get_configured_power_profiles(config)
+    )
+    if has_tpl:
+        pkg_baseline = readmsr('MSR_PKG_POWER_LIMIT', cpu=0)
+        mchbar_mmio = open_mchbar_power_limit_mmio(pkg_baseline)
 
     next_hwp_write = 0
     applied_source = None
@@ -1596,27 +1623,54 @@ def _power_thread(state, exit_event):
                 match = OK if write_value == read_value else ERR
                 log(f'[D] CONFIG_TDP_CONTROL - write {write_value:#x} - read {read_value:#x} - match {match}')
 
-        # set PL1/2 on MSR
+        # Apply TPL only when the direct mirror was validated against the current MSR.
         if 'MSR_PKG_POWER_LIMIT' in regs[reg_profile]:
             write_value = regs[reg_profile]['MSR_PKG_POWER_LIMIT']
-            writemsr('MSR_PKG_POWER_LIMIT', write_value)
-            if args.debug:
-                read_value = readmsr('MSR_PKG_POWER_LIMIT', 0, 55, flatten=True)
-                match = OK if write_value == read_value else ERR
-                log(f'[D] MSR PACKAGE_POWER_LIMIT - write {write_value:#x} - read {read_value:#x} - match {match}')
-            if mchbar_mmio is not None:
-                # set MCHBAR register to the same PL1/2 values
-                try:
-                    mchbar_mmio.write64(0, write_value)
-                    if args.debug:
-                        read_value = mchbar_mmio.read64(0)
-                        match = OK if write_value == read_value else ERR
-                        log(
-                            f'[D] MCHBAR PACKAGE_POWER_LIMIT - write {write_value:#x} - read {read_value:#x} - match {match}'
-                        )
-                except OSError as e:
-                    warning(f'Unable to write MCHBAR package power limits ({e}); disabling only MMIO writes.')
+            if mchbar_mmio is None:
+                warning(
+                    'Skipping package power update because no MMIO==MSR-validated '
+                    'direct MCHBAR mirror is available.'
+                )
+            else:
+                msr_before = readmsr('MSR_PKG_POWER_LIMIT', cpu=0)
+                mmio_before = mchbar_mmio.read64(0)
+                if msr_before != mmio_before:
+                    warning(
+                        f'MSR/MCHBAR diverged before TPL write '
+                        f'(MSR={msr_before:#x}, MMIO={mmio_before:#x}); disabling TPL writes.'
+                    )
+                    mchbar_mmio.close()
                     mchbar_mmio = None
+                else:
+                    try:
+                        if write_value != msr_before:
+                            writemsr('MSR_PKG_POWER_LIMIT', write_value, cpu=0)
+                        if mchbar_mmio.read64(0) != write_value:
+                            mchbar_mmio.write64(0, write_value)
+                        msr_readback = readmsr('MSR_PKG_POWER_LIMIT', cpu=0)
+                        mmio_readback = mchbar_mmio.read64(0)
+                        if msr_readback != write_value or mmio_readback != write_value:
+                            raise OSError(
+                                f'TPL verify failed: MSR={msr_readback:#x}, MMIO={mmio_readback:#x}'
+                            )
+                    except (OSError, MMIOError) as exc:
+                        rollback_errors = []
+                        try:
+                            if mchbar_mmio.read64(0) != mmio_before:
+                                mchbar_mmio.write64(0, mmio_before)
+                        except (OSError, MMIOError) as rollback_exc:
+                            rollback_errors.append(f'MCHBAR: {rollback_exc}')
+                        try:
+                            if readmsr('MSR_PKG_POWER_LIMIT', cpu=0) != msr_before:
+                                writemsr('MSR_PKG_POWER_LIMIT', msr_before, cpu=0)
+                        except (OSError, IOError) as rollback_exc:
+                            rollback_errors.append(f'MSR: {rollback_exc}')
+                        suffix = (
+                            f'; rollback issues: {"; ".join(rollback_errors)}'
+                            if rollback_errors
+                            else '; rollback attempted'
+                        )
+                        warning(f'Package power update failed: {exc}{suffix}', oneshot=False)
 
         # Legacy Disable_BDPROCHOT is now reversible: False explicitly restores bit 0.
         disable_bdprochot = config.getboolean(
