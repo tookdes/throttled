@@ -1654,10 +1654,8 @@ def _hwp_epp(config, source=None, profile=None):
     source = source or power.get('source')
     profile = profile or source
     section = profile if profile in config else source
-    if section not in config:
-        return None
 
-    epp = config.getint(section, 'HWP_EPP', fallback=None)
+    epp = config.getint(section, 'HWP_EPP', fallback=None) if section in config else None
     if epp is not None:
         return epp
 

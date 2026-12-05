@@ -125,8 +125,16 @@ class PowerSourceFlipTests(unittest.TestCase):
         with mock.patch.object(throttled, 'read_mchbar_base', return_value=0):
             with mock.patch.object(throttled, 'MMIO'):
                 with mock.patch.object(throttled, 'is_on_battery', return_value=False):
-                    with mock.patch.object(throttled, 'undervolt', lambda config, source=None: calls.append(('undervolt', source))):
-                        with mock.patch.object(throttled, 'set_icc_max', lambda config, source=None: calls.append(('iccmax', source))):
+                    with mock.patch.object(
+                        throttled,
+                        'undervolt',
+                        lambda config, source=None, profile=None: calls.append(('undervolt', source)),
+                    ):
+                        with mock.patch.object(
+                            throttled,
+                            'set_icc_max',
+                            lambda config, source=None, profile=None: calls.append(('iccmax', source)),
+                        ):
                             with mock.patch.object(throttled, 'log'):
                                 throttled.power_thread(state, StopAfterWait())
 
