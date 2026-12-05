@@ -297,7 +297,8 @@ class PR394FixTests(unittest.TestCase):
 
     def test_open_mchbar_requires_same_run_msr_equality_preflight(self):
         throttled = load_throttled()
-        mapping = mock.Mock()
+        mapping = mock.MagicMock()
+        mapping.__enter__.return_value = mapping
         mapping.read64.return_value = 0x1111
 
         with mock.patch.object(throttled, 'read_mchbar_base', return_value=0xFED10000):
@@ -416,6 +417,10 @@ class PR394FixTests(unittest.TestCase):
         }
         powercap.snapshot.return_value = before
         powercap.write.side_effect = throttled.PowercapError('above kernel maximum')
+        mmio_state = {'value': 0x8000}
+        mapping = mock.Mock()
+        mapping.read64.side_effect = lambda offset: mmio_state['value']
+        mapping.write64.side_effect = lambda offset, value: mmio_state.__setitem__('value', value)
 
         def readmsr(name, *args, **kwargs):
             if name == 'MSR_PKG_POWER_LIMIT':
@@ -430,9 +435,14 @@ class PR394FixTests(unittest.TestCase):
                 with mock.patch.object(throttled, 'get_power_unit', return_value=0.125):
                     with mock.patch.object(throttled, 'get_time_unit', return_value=1 / 1024):
                         with mock.patch.object(throttled, 'warning'):
-                            throttled.apply_package_power_limit(0x8001, mmio_powercap=powercap)
+                            throttled.apply_package_power_limit(
+                                0x8001,
+                                mmio_powercap=powercap,
+                                mchbar_mmio=mapping,
+                            )
 
         self.assertEqual(msr_state['value'], 0x8000)
+        self.assertEqual(mmio_state['value'], 0x8000)
         self.assertEqual(write.call_args_list[-1], mock.call('MSR_PKG_POWER_LIMIT', 0x8000, cpu=0))
         powercap.restore.assert_called_once_with(before)
     def test_direct_mchbar_failure_rolls_package_msr_back(self):
