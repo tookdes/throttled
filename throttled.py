@@ -853,18 +853,54 @@ def get_undervolt(plane=None, convert=False):
     return out
 
 
-def undervolt(config, source=None):
-    """Apply the undervolt offsets from the config to all voltage planes."""
-    eff_source = resolve_effective_profile(config, source=source)
-    section = f'UNDERVOLT.{eff_source}'
-    if section not in config:
-        section = f'UNDERVOLT.{source or power.get("source") or "AC"}'
-    if section not in config:
-        section = 'UNDERVOLT'
-    if (section not in config and 'UNDERVOLT' not in config) or 'UNDERVOLT' in UNSUPPORTED_FEATURES:
+def _control_section_candidates(prefix, profile=None, source=None):
+    """Return explicit control-section precedence: composite -> PPD -> power -> global."""
+    candidates = []
+    profile = profile or source
+    source = source or power.get('source') or 'AC'
+
+    if profile:
+        candidates.append(f'{prefix}.{profile}')
+        if '.' in profile:
+            candidates.append(f'{prefix}.{profile.split(".", 1)[0]}')
+    candidates.append(f'{prefix}.{source}')
+    candidates.append(prefix)
+
+    result = []
+    for section in candidates:
+        if section not in result:
+            result.append(section)
+    return result
+
+
+def _get_profiled_float(config, prefix, option, profile=None, source=None, default=None):
+    for section in _control_section_candidates(prefix, profile=profile, source=source):
+        if section in config and config.has_option(section, option):
+            return config.getfloat(section, option)
+    return default
+
+
+def undervolt(config, source=None, profile=None):
+    """Apply undervolt using composite -> PPD -> power-source -> global fallback."""
+    if 'UNDERVOLT' in UNSUPPORTED_FEATURES:
         return
+
+    actual_source = source or power.get('source') or 'AC'
+    effective_profile = profile or actual_source
+    if not any(section in config for section in _control_section_candidates(
+        'UNDERVOLT', profile=effective_profile, source=actual_source
+    )):
+        return
+
     for plane in VOLTAGE_PLANES:
-        write_offset_mv = config.getfloat(section, plane, fallback=config.getfloat('UNDERVOLT', plane, fallback=0.0))
+        write_offset_mv = _get_profiled_float(
+            config,
+            'UNDERVOLT',
+            plane,
+            profile=effective_profile,
+            source=actual_source,
+            default=0.0,
+        )
         write_value = calc_undervolt_msr(plane, write_offset_mv)
         writemsr('MSR_OC_MAILBOX', write_value)
         if args.debug:
@@ -873,7 +909,9 @@ def undervolt(config, source=None):
             read_offset_mv = calc_undervolt_mv(read_value)
             match = OK if write_value == read_value else ERR
             log(
-                f'[D] Undervolt plane {plane:s} - write {write_offset_mv:.0f} mV ({write_value:#x}) - read {read_offset_mv:.0f} mV ({read_value:#x}) - match {match}'
+                f'[D] Undervolt plane {plane:s} - write {write_offset_mv:.0f} mV '
+                f'({write_value:#x}) - read {read_offset_mv:.0f} mV '
+                f'({read_value:#x}) - match {match}'
             )
 
 
@@ -945,38 +983,44 @@ def get_icc_max(plane=None, convert=False):
     return out
 
 
-def set_icc_max(config, source=None):
-    """Apply the IccMax limits from the config to all current planes."""
+def set_icc_max(config, source=None, profile=None):
+    """Apply IccMax using composite -> PPD -> power-source -> global fallback."""
     if 'ICCMAX' in UNSUPPORTED_FEATURES:
         return
-    eff_source = resolve_effective_profile(config, source=source)
-    section = f'ICCMAX.{eff_source}'
-    if section not in config:
-        section = f'ICCMAX.{source or power.get("source") or "AC"}'
-    if section not in config:
-        section = 'ICCMAX'
+
+    actual_source = source or power.get('source') or 'AC'
+    effective_profile = profile or actual_source
+    candidates = _control_section_candidates(
+        'ICCMAX',
+        profile=effective_profile,
+        source=actual_source,
+    )
+    if not any(section in config for section in candidates):
+        return
+
     for plane in CURRENT_PLANES:
-        try:
-            write_current_amp = config.getfloat(
-                section, plane, fallback=config.getfloat('ICCMAX', plane, fallback=-1.0)
+        write_current_amp = _get_profiled_float(
+            config,
+            'ICCMAX',
+            plane,
+            profile=effective_profile,
+            source=actual_source,
+            default=-1.0,
+        )
+        if write_current_amp is None or write_current_amp <= 0:
+            continue
+        write_value = calc_icc_max_msr(plane, write_current_amp)
+        writemsr('MSR_OC_MAILBOX', write_value)
+        if args.debug:
+            write_value &= 0x3FF
+            read_value = get_icc_max(plane)[plane]
+            read_current_A = calc_icc_max_amp(read_value)
+            match = OK if write_value == read_value else ERR
+            log(
+                f'[D] IccMax plane {plane:s} - write {calc_icc_max_amp(write_value):.2f} A '
+                f'({write_value:#x}) - read {read_current_A:.2f} A '
+                f'({read_value:#x}) - match {match}'
             )
-            if write_current_amp <= 0 and any(
-                config.getfloat(key, plane, fallback=-1.0) > 0 for key in ICCMAX_KEYS
-            ):
-                warning(f'IccMax {plane:s} is not configured for the {eff_source:s} profile: leaving it untouched.')
-            if write_current_amp > 0:
-                write_value = calc_icc_max_msr(plane, write_current_amp)
-                writemsr('MSR_OC_MAILBOX', write_value)
-                if args.debug:
-                    write_value &= 0x3FF
-                    read_value = get_icc_max(plane)[plane]
-                    read_current_A = calc_icc_max_amp(read_value)
-                    match = OK if write_value == read_value else ERR
-                    log(
-                        f'[D] IccMax plane {plane:s} - write {calc_icc_max_amp(write_value):.2f} A ({write_value:#x}) - read {read_current_A:.2f} A ({read_value:#x}) - match {match}'
-                    )
-        except (configparser.NoSectionError, configparser.NoOptionError):
-            pass
 
 
 def _remove_config_option(config, section, option):
@@ -996,7 +1040,8 @@ def load_config():
     if not power_profiles:
         fatal('At least one power profile ([AC] or [BATTERY]) is required.')
 
-    boolean_options = [('GENERAL', 'Enabled'), ('GENERAL', 'Autoreload'), ('AC', 'HWP_Mode')]
+    boolean_options = [('GENERAL', 'Enabled'), ('GENERAL', 'Autoreload')]
+    boolean_options.extend((profile, 'HWP_Mode') for profile in power_profiles)
     boolean_options.extend((profile, 'Disable_BDPROCHOT') for profile in power_profiles)
     for section, option in boolean_options:
         try:
@@ -1006,7 +1051,7 @@ def load_config():
 
     # config values sanity check
     for power_source in power_profiles:
-        for option in ('Update_Rate_s', 'PL1_Tdp_W', 'PL1_Duration_s', 'PL2_Tdp_W', 'PL2_Duration_S'):
+        for option in ('Update_Rate_s', 'PL1_Tdp_W', 'PL1_Duration_s', 'PL2_Tdp_W', 'PL2_Duration_s'):
             value = None
             # a malformed profile value may mask a second malformed value inherited from [DEFAULT]
             for _ in range(2):
@@ -1045,13 +1090,8 @@ def load_config():
                     f'[!] Overriding invalid "Trip_Temp_C" value in "{power_source:s}": {trip_temp:.1f} -> {valid_trip_temp:.1f}'
                 )
 
-    # handle the case where only one of UNDERVOLT.AC, UNDERVOLT.BATTERY keys exists
-    # by forcing the other key to all zeros (ie. no undervolt); synthesizing it
-    # before the vetting below puts its [DEFAULT]-inherited planes through it too
-    if any(key in config for key in UNDERVOLT_KEYS[1:]):
-        for key in UNDERVOLT_KEYS[1:]:
-            if key not in config:
-                config.add_section(key)
+    # Missing UNDERVOLT profile sections are intentionally not synthesized.
+    # Runtime fallback is explicit: composite -> PPD -> AC/BATTERY -> global.
 
     # the mailbox field is signed 11-bit: reject anything below -1000 mV instead of wrapping it positive
     for key in UNDERVOLT_KEYS:
@@ -1077,11 +1117,6 @@ def load_config():
                             # the plane names are shared with ICCMAX: shadow the inherited value, never touch [DEFAULT]
                             config.set(key, plane, '0')
                             break
-
-    for key in UNDERVOLT_KEYS[1:]:
-        if key in config:
-            for plane in VOLTAGE_PLANES:
-                config.set(key, plane, str(config.getfloat(key, plane, fallback=0.0)))
 
     # Check for CORE/CACHE values mismatch
     for key in UNDERVOLT_KEYS:
