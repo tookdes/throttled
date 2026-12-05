@@ -285,32 +285,20 @@ class PR394FixTests(unittest.TestCase):
                 read.assert_not_called()
                 warning.assert_called_once()
 
-    def test_power_thread_gates_mmio_on_the_pci_identity(self):
+    def test_open_mchbar_requires_readonly_msr_equality_preflight(self):
         throttled = load_throttled()
-        config = make_config()
-        state = {'config': config, 'regs': {'AC': {'MSR_PKG_POWER_LIMIT': 0x1234}, 'BATTERY': {}}}
-        mapping = mock.Mock()
+        mapping = mock.MagicMock()
+        mapping.__enter__.return_value = mapping
+        mapping.read64.return_value = 0x1111
 
-        with mock.patch.object(throttled, '_read_host_bridge_identity', return_value=(0x8086, 0x5914)):
-            with mock.patch.object(throttled, '_read_mchbar_dword', side_effect=(0xFED10001, 0)):
-                with mock.patch.object(throttled, 'MMIO', return_value=mapping) as mmio:
-                    with mock.patch.object(throttled, 'writemsr'):
-                        throttled._power_thread(state, StopAfterWait())
+        with mock.patch.object(throttled, 'read_mchbar_base', return_value=0xFED10000):
+            with mock.patch.object(throttled, 'MMIO', return_value=mapping) as mmio:
+                with mock.patch.object(throttled, 'warning') as warning:
+                    opened = throttled.open_mchbar_power_limit_mmio(0x2222)
 
-        mmio.assert_called_once_with(0xFED159A0, 8)
-        mapping.write64.assert_called_once_with(0, 0x1234)
-
-        with mock.patch.object(throttled, '_read_host_bridge_identity', return_value=(0x8086, 0xFFFF)):
-            with mock.patch.object(throttled, '_read_mchbar_dword') as read:
-                with mock.patch.object(throttled, 'MMIO') as mmio:
-                    with mock.patch.object(throttled, 'writemsr') as writemsr:
-                        with mock.patch.object(throttled, 'warning'):
-                            throttled._power_thread(state, StopAfterWait())
-
-        read.assert_not_called()
-        mmio.assert_not_called()
-        writemsr.assert_called_once_with('MSR_PKG_POWER_LIMIT', 0x1234)
-
+        self.assertIsNone(opened)
+        mmio.assert_called_once_with(0xFED159A0, 8, readonly=True)
+        self.assertIn('preflight mismatch', warning.call_args.args[0])
     def test_mchbar_reader_retries_a_complete_pair_after_either_ecam_read_fails(self):
         throttled = load_throttled()
         values = {'48.l': b'fedc0001\n', '4c.l': b'00000001\n'}
@@ -351,54 +339,70 @@ class PR394FixTests(unittest.TestCase):
                 with mock.patch.object(throttled, 'check_output', side_effect=error):
                     self.assertIsNone(throttled._read_mchbar_dword('ecam'))
 
-    def test_invalid_mchbar_never_opens_dev_mem_and_keeps_msr_writes(self):
+    def test_invalid_mchbar_fail_closed_skips_package_power_msr_write(self):
         throttled = load_throttled()
         config = make_config()
         state = {'config': config, 'regs': {'AC': {'MSR_PKG_POWER_LIMIT': 0x1234}, 'BATTERY': {}}}
-        values = {'48.l': b'fed1f001\n', '4c.l': b'00000000\n'}
 
-        with mock.patch.object(throttled, '_read_host_bridge_identity', return_value=(0x8086, 0xA706)):
-            with mock.patch.object(throttled, 'check_output', side_effect=lambda cmd, stderr: values[cmd[-1]]) as check:
-                with mock.patch.object(throttled, 'MMIO') as mmio:
-                    with mock.patch.object(throttled, 'writemsr') as writemsr:
-                        with mock.patch.object(throttled, 'warning'):
-                            throttled._power_thread(state, StopAfterWait())
-
-        self.assertEqual(check.call_count, 4)
-        mmio.assert_not_called()
-        writemsr.assert_called_once_with('MSR_PKG_POWER_LIMIT', 0x1234)
-
-    def test_mchbar_mapping_uses_the_clean_base_and_documented_offset(self):
-        throttled = load_throttled()
-        config = make_config()
-        state = {'config': config, 'regs': {'AC': {'MSR_PKG_POWER_LIMIT': 0x1234}, 'BATTERY': {}}}
-        mapping = mock.Mock()
-
-        with mock.patch.object(throttled, 'read_mchbar_base', return_value=0xFED10000):
-            with mock.patch.object(throttled, 'MMIO', return_value=mapping) as mmio:
-                with mock.patch.object(throttled, 'writemsr'):
-                    throttled._power_thread(state, StopAfterWait())
-
-        mmio.assert_called_once_with(0xFED159A0, 8)
-        mapping.write64.assert_called_once_with(0, 0x1234)
-
-    def test_mchbar_write_error_disables_only_the_mmio_path(self):
-        throttled = load_throttled()
-        config = make_config()
-        state = {'config': config, 'regs': {'AC': {'MSR_PKG_POWER_LIMIT': 0x1234}, 'BATTERY': {}}}
-        mapping = mock.Mock()
-        mapping.write64.side_effect = throttled.MMIOError('blocked')
-
-        with mock.patch.object(throttled, 'read_mchbar_base', return_value=0xFED10000):
-            with mock.patch.object(throttled, 'MMIO', return_value=mapping):
+        with mock.patch.object(throttled, 'open_mchbar_power_limit_mmio', return_value=None):
+            with mock.patch.object(throttled, 'readmsr', return_value=0x1111):
                 with mock.patch.object(throttled, 'writemsr') as writemsr:
                     with mock.patch.object(throttled, 'warning') as warning:
                         throttled._power_thread(state, StopAfterWait())
 
-        writemsr.assert_called_once_with('MSR_PKG_POWER_LIMIT', 0x1234)
-        mapping.write64.assert_called_once_with(0, 0x1234)
-        self.assertIn('disabling only MMIO writes', warning.call_args.args[0])
+        writemsr.assert_not_called()
+        self.assertTrue(
+            any('Skipping package power update' in call.args[0] for call in warning.call_args_list)
+        )
+    def test_validated_mchbar_keeps_msr_and_mmio_in_sync(self):
+        throttled = load_throttled()
+        config = make_config()
+        state = {'config': config, 'regs': {'AC': {'MSR_PKG_POWER_LIMIT': 0x1234}, 'BATTERY': {}}}
+        msr_state = {'value': 0x1111}
+        mmio_state = {'value': 0x1111}
+        mapping = mock.Mock()
+        mapping.read64.side_effect = lambda offset: mmio_state['value']
+        mapping.write64.side_effect = lambda offset, value: mmio_state.__setitem__('value', value)
 
+        def readmsr(name, *args, **kwargs):
+            return msr_state['value']
+
+        def writemsr(name, value, cpu=None):
+            self.assertEqual(cpu, 0)
+            msr_state['value'] = value
+
+        with mock.patch.object(throttled, 'readmsr', side_effect=readmsr):
+            with mock.patch.object(throttled, 'writemsr', side_effect=writemsr):
+                with mock.patch.object(throttled, 'open_mchbar_power_limit_mmio', return_value=mapping):
+                    throttled._power_thread(state, StopAfterWait())
+
+        self.assertEqual(msr_state['value'], 0x1234)
+        self.assertEqual(mmio_state['value'], 0x1234)
+    def test_mchbar_write_error_rolls_package_msr_back(self):
+        throttled = load_throttled()
+        config = make_config()
+        state = {'config': config, 'regs': {'AC': {'MSR_PKG_POWER_LIMIT': 0x1234}, 'BATTERY': {}}}
+        msr_state = {'value': 0x1111}
+        mapping = mock.Mock()
+        mapping.read64.return_value = 0x1111
+        mapping.write64.side_effect = throttled.MMIOError('blocked')
+
+        def readmsr(name, *args, **kwargs):
+            return msr_state['value']
+
+        def writemsr(name, value, cpu=None):
+            msr_state['value'] = value
+
+        with mock.patch.object(throttled, 'readmsr', side_effect=readmsr):
+            with mock.patch.object(throttled, 'writemsr', side_effect=writemsr):
+                with mock.patch.object(throttled, 'open_mchbar_power_limit_mmio', return_value=mapping):
+                    with mock.patch.object(throttled, 'warning') as warning:
+                        throttled._power_thread(state, StopAfterWait())
+
+        self.assertEqual(msr_state['value'], 0x1111)
+        self.assertTrue(
+            any('Package power update failed' in call.args[0] for call in warning.call_args_list)
+        )
     def test_power_thread_autoreload_updates_shared_state_for_dbus_callbacks(self):
         throttled = load_throttled()
         old_config = make_config(autoreload=True)
@@ -415,17 +419,21 @@ class PR394FixTests(unittest.TestCase):
         self.assertIs(state['config'], new_config)
         self.assertIs(state['regs'], new_regs)
 
-    def test_sleep_callback_reads_current_config_from_state(self):
+    def test_sleep_callback_reads_current_config_and_requests_profile_reapply(self):
         throttled = load_throttled()
         updated_config = make_config()
         state = {'config': updated_config}
-        calls = []
+        throttled.profile_wake_event.clear()
+        throttled.power['reapply_pending'] = False
 
-        with mock.patch.object(throttled, 'undervolt', lambda config: calls.append(('undervolt', config))):
-            with mock.patch.object(throttled, 'set_icc_max', lambda config: calls.append(('iccmax', config))):
+        with mock.patch.object(throttled, 'undervolt') as undervolt:
+            with mock.patch.object(throttled, 'set_icc_max') as iccmax:
                 throttled.handle_sleep_prepare(False, state)
 
-        self.assertEqual(calls, [('undervolt', updated_config), ('iccmax', updated_config)])
+        undervolt.assert_not_called()
+        iccmax.assert_not_called()
+        self.assertTrue(throttled.power['reapply_pending'])
+        self.assertTrue(throttled.profile_wake_event.is_set())
 
 
 if __name__ == '__main__':

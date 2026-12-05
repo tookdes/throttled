@@ -24,37 +24,100 @@ def load_throttled():
 
 
 class HWPPerCpuTests(unittest.TestCase):
-    def test_set_hwp_rewrites_each_cpu_independently(self):
+    def test_set_hwp_changes_only_epp_and_preserves_request_fields(self):
         throttled = load_throttled()
         current = {
             0: 0xAAAABBBB01020304,
             2: 0x1111222233445566,
         }
+        original = dict(current)
 
         def readmsr(msr, *args, cpu=None, **kwargs):
+            if msr == 'IA32_PM_ENABLE':
+                return 1
             self.assertEqual(msr, 'IA32_HWP_REQUEST')
             return current[cpu]
 
+        def writemsr(msr, value, cpu=None):
+            self.assertEqual(msr, 'IA32_HWP_REQUEST')
+            current[cpu] = value
+
         with mock.patch.object(throttled, '_ensure_msr_module', return_value=['/dev/cpu/0/msr', '/dev/cpu/2/msr']):
             with mock.patch.object(throttled, 'readmsr', side_effect=readmsr):
-                with mock.patch.object(throttled, 'writemsr') as writemsr:
-                    throttled.set_hwp(True)
+                with mock.patch.object(throttled, 'writemsr', side_effect=writemsr) as write:
+                    with mock.patch.object(throttled, 'set_vr_current_config') as vr:
+                        with mock.patch.object(throttled, 'set_uncore_ratio_limit') as uncore:
+                            throttled.set_hwp(True)
 
-        expected = [
-            mock.call('MSR_UNCORE_RATIO_LIMIT', 0x0820),
-            mock.call('MSR_VR_CURRENT_CONFIG', 700),
-            mock.call(
-                'IA32_HWP_REQUEST',
-                (current[0] & 0xFFFFFFFF00000000) | (0x00 << 24) | (46 << 8) | 30,
-                cpu=0,
-            ),
-            mock.call(
-                'IA32_HWP_REQUEST',
-                (current[2] & 0xFFFFFFFF00000000) | (0x00 << 24) | (46 << 8) | 30,
-                cpu=2,
-            ),
-        ]
-        self.assertEqual(writemsr.call_args_list, expected)
+        mask = 0xFF << 24
+        for cpu in (0, 2):
+            self.assertEqual((current[cpu] >> 24) & 0xFF, throttled.HWP_PERFORMANCE_VALUE)
+            self.assertEqual(current[cpu] & ~mask, original[cpu] & ~mask)
+        self.assertEqual(write.call_count, 2)
+        vr.assert_not_called()
+        uncore.assert_not_called()
+
+    def test_set_hwp_none_has_zero_side_effects(self):
+        throttled = load_throttled()
+        with mock.patch.object(throttled, 'readmsr') as read:
+            with mock.patch.object(throttled, 'writemsr') as write:
+                throttled.set_hwp(None)
+        read.assert_not_called()
+        write.assert_not_called()
+
+    def test_set_hwp_updates_package_epp_when_package_control_is_active(self):
+        throttled = load_throttled()
+        state = {
+            ('IA32_HWP_REQUEST', 0): 1 << 42,
+            ('IA32_HWP_REQUEST', 1): 0,
+            ('IA32_HWP_REQUEST_PKG', 0): 0xAABBCCDD11223344,
+        }
+
+        def readmsr(msr, *args, cpu=None, **kwargs):
+            if msr == 'IA32_PM_ENABLE':
+                return 1
+            return state[(msr, cpu)]
+
+        def writemsr(msr, value, cpu=None):
+            state[(msr, cpu)] = value
+
+        original_pkg = state[('IA32_HWP_REQUEST_PKG', 0)]
+        with mock.patch.object(throttled, '_ensure_msr_module', return_value=['/dev/cpu/0/msr', '/dev/cpu/1/msr']):
+            with mock.patch.object(throttled, 'readmsr', side_effect=readmsr):
+                with mock.patch.object(throttled, 'writemsr', side_effect=writemsr):
+                    throttled.set_hwp(False)
+
+        mask = 0xFF << 24
+        package = state[('IA32_HWP_REQUEST_PKG', 0)]
+        self.assertEqual((package >> 24) & 0xFF, throttled.HWP_DEFAULT_VALUE)
+        self.assertEqual(package & ~mask, original_pkg & ~mask)
+
+    def test_vr_and_uncore_helpers_are_cpu0_rmw_only(self):
+        throttled = load_throttled()
+        state = {
+            'MSR_VR_CURRENT_CONFIG': 0x1234567800000088,
+            'MSR_UNCORE_RATIO_LIMIT': 0xAABBCCDDEEFF90A0,
+        }
+
+        def readmsr(msr, *args, cpu=None, **kwargs):
+            self.assertEqual(cpu, 0)
+            return state[msr]
+
+        def writemsr(msr, value, cpu=None):
+            self.assertEqual(cpu, 0)
+            state[msr] = value
+
+        vr_before = state['MSR_VR_CURRENT_CONFIG']
+        uncore_before = state['MSR_UNCORE_RATIO_LIMIT']
+        with mock.patch.object(throttled, 'readmsr', side_effect=readmsr):
+            with mock.patch.object(throttled, 'writemsr', side_effect=writemsr):
+                self.assertTrue(throttled.set_vr_current_config(50))
+                self.assertTrue(throttled.set_uncore_ratio_limit(30, 8))
+
+        self.assertEqual(state['MSR_VR_CURRENT_CONFIG'] & ~0x1FFF, vr_before & ~0x1FFF)
+        self.assertEqual(state['MSR_UNCORE_RATIO_LIMIT'] & ~0x7F7F, uncore_before & ~0x7F7F)
+        self.assertEqual(state['MSR_UNCORE_RATIO_LIMIT'] & 0x7F7F, 0x081E)
+
 
     def test_writemsr_cpu_targets_one_msr_device(self):
         throttled = load_throttled()
@@ -117,12 +180,15 @@ class HWPPerCpuTests(unittest.TestCase):
         self.assertEqual(exit_context.exception.code, 1)
         self.assertIn('CPU 2 went offline while reading MSR IA32_HWP_REQUEST (774); aborting.', stderr.getvalue())
 
-    def test_hwp_probe_writes_back_only_cpu0(self):
+    def test_hwp_capability_probe_is_read_only(self):
         throttled = load_throttled()
 
         def readmsr(msr, *args, cpu=None, **kwargs):
-            self.assertEqual((msr, cpu), ('IA32_HWP_REQUEST', 0))
-            return 0x1234
+            if msr == 'IA32_PM_ENABLE':
+                return 1
+            if msr == 'IA32_HWP_REQUEST':
+                return 0x1234
+            raise AssertionError(msr)
 
         with mock.patch.object(throttled, 'get_undervolt', return_value={'CORE': 0}):
             with mock.patch.object(throttled, 'get_icc_max', return_value={'CORE': 0}):
@@ -130,7 +196,7 @@ class HWPPerCpuTests(unittest.TestCase):
                     with mock.patch.object(throttled, 'writemsr') as writemsr:
                         throttled.test_msr_rw_capabilities()
 
-        writemsr.assert_called_once_with('IA32_HWP_REQUEST', 0x1234, cpu=0)
+        writemsr.assert_not_called()
 
 
 if __name__ == '__main__':

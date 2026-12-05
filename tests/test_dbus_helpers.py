@@ -33,20 +33,26 @@ class DBusHelperTests(unittest.TestCase):
         self.assertEqual(throttled.power['source'], 'AC')
         self.assertEqual(throttled.power['method'], 'dbus')
 
-    def test_resume_callback_reapplies_settings_only_after_wake(self):
+    def test_resume_callback_marks_full_profile_for_immediate_reapply(self):
         throttled = load_throttled()
         config = throttled.configparser.ConfigParser()
         config.add_section('GENERAL')
         config.set('GENERAL', 'Enabled', 'True')
-        calls = []
+        throttled.profile_wake_event.clear()
+        throttled.power['reapply_pending'] = False
 
-        with mock.patch.object(throttled, 'undervolt', lambda config: calls.append(('undervolt', config))):
-            with mock.patch.object(throttled, 'set_icc_max', lambda config: calls.append(('iccmax', config))):
+        with mock.patch.object(throttled, 'undervolt') as undervolt:
+            with mock.patch.object(throttled, 'set_icc_max') as iccmax:
                 throttled.handle_sleep_prepare(True, config)
-                self.assertEqual(calls, [])
+                self.assertFalse(throttled.profile_wake_event.is_set())
+                self.assertFalse(throttled.power['reapply_pending'])
 
                 throttled.handle_sleep_prepare(False, config)
-                self.assertEqual(calls, [('undervolt', config), ('iccmax', config)])
+
+        undervolt.assert_not_called()
+        iccmax.assert_not_called()
+        self.assertTrue(throttled.profile_wake_event.is_set())
+        self.assertTrue(throttled.power['reapply_pending'])
 
     def test_dbus_resume_signal_enabled_when_undervolt_or_iccmax_configured(self):
         throttled = load_throttled()
@@ -81,7 +87,10 @@ class DBusHelperTests(unittest.TestCase):
                 context = asyncio.run(throttled.setup_dbus_signal_handlers(config))
 
         self.assertIn('upower', context)
-        warning.assert_called_once_with('login1 is unavailable; resume-time reapplication is disabled.')
+        warning.assert_called_once_with(
+            'login1 is unavailable; immediate resume reapplication is disabled '
+            'and the periodic power loop remains the fallback.'
+        )
         bus.disconnect.assert_not_called()
 
 
@@ -93,8 +102,9 @@ class DBusLoopTests(unittest.IsolatedAsyncioTestCase):
         context = {'bus': bus}
 
         with mock.patch.object(throttled, 'setup_dbus_signal_handlers', return_value=context):
-            with self.assertRaisesRegex(ConnectionError, 'bus lost'):
-                await asyncio.wait_for(throttled.run_dbus_loop(object()), timeout=1)
+            with mock.patch.object(throttled, '_poll_ppd_profile', new=mock.AsyncMock()):
+                with self.assertRaisesRegex(ConnectionError, 'bus lost'):
+                    await asyncio.wait_for(throttled.run_dbus_loop(object()), timeout=1)
 
         bus.wait_for_disconnect.assert_awaited_once_with()
         bus.disconnect.assert_called_once_with()

@@ -214,6 +214,7 @@ class ConfigValidationTests(unittest.TestCase):
         with (
             mock.patch.object(throttled, 'build_arg_parser', return_value=parser),
             mock.patch.object(throttled, 'load_config', return_value=config),
+            mock.patch.object(throttled.os, 'geteuid', return_value=0),
             mock.patch.object(throttled, 'check_kernel'),
             mock.patch.object(throttled, 'check_cpu', return_value=cpuid),
             mock.patch.object(throttled, 'set_msr_allow_writes'),
@@ -231,7 +232,7 @@ class ConfigValidationTests(unittest.TestCase):
         ):
             throttled.main()
 
-        thread.assert_any_call(target=throttled.monitor, args=(mock.ANY, 0.5, cpuid))
+        thread.assert_any_call(target=throttled.monitor, args=(mock.ANY, 0.5, cpuid, config))
 
     def test_load_config_disables_malformed_power_limits(self):
         throttled = load_throttled()
@@ -265,6 +266,8 @@ class ConfigValidationTests(unittest.TestCase):
             ('GENERAL', 'Enabled'),
             ('GENERAL', 'Autoreload'),
             ('AC', 'HWP_Mode'),
+            ('BATTERY', 'HWP_Mode'),
+            ('PERFORMANCE', 'HWP_Mode'),
             ('AC', 'Disable_BDPROCHOT'),
             ('BATTERY', 'Disable_BDPROCHOT'),
         )
@@ -277,10 +280,13 @@ class ConfigValidationTests(unittest.TestCase):
                     f'Enabled: {"invalid" if option == "Enabled" else "True"}\n'
                     f'Autoreload: {"invalid" if option == "Autoreload" else "False"}\n'
                     '[AC]\nUpdate_Rate_s: 5\n'
-                    f'HWP_Mode: {"invalid" if option == "HWP_Mode" else "False"}\n'
+                    f'HWP_Mode: {"invalid" if section == "AC" and option == "HWP_Mode" else "False"}\n'
                     f'Disable_BDPROCHOT: {"invalid" if section == "AC" and option == "Disable_BDPROCHOT" else "False"}\n'
                     '[BATTERY]\nUpdate_Rate_s: 5\n'
-                    f'Disable_BDPROCHOT: {"invalid" if section == "BATTERY" else "False"}\n'
+                    f'HWP_Mode: {"invalid" if section == "BATTERY" and option == "HWP_Mode" else "False"}\n'
+                    f'Disable_BDPROCHOT: {"invalid" if section == "BATTERY" and option == "Disable_BDPROCHOT" else "False"}\n'
+                    '[PERFORMANCE]\nUpdate_Rate_s: 2\n'
+                    f'HWP_Mode: {"invalid" if section == "PERFORMANCE" and option == "HWP_Mode" else "False"}\n'
                 )
                 stderr = io.StringIO()
 
@@ -619,19 +625,30 @@ class ConfigValidationTests(unittest.TestCase):
 
         writemsr.assert_called_once()
 
-    def test_loader_vets_the_synthesized_undervolt_profile_against_default_planes(self):
+    def test_loader_does_not_synthesize_missing_undervolt_profiles(self):
         throttled = load_throttled()
         throttled.args.config = self.write_config(
-            '[DEFAULT]\nGPU: bogus\n[GENERAL]\nEnabled: True\n[AC]\nUpdate_Rate_s: 5\n[UNDERVOLT.AC]\nGPU: -50\n'
+            '[DEFAULT]\nGPU: bogus\n[GENERAL]\nEnabled: True\n[AC]\nUpdate_Rate_s: 5\n'
+            '[UNDERVOLT.AC]\nGPU: -50\n'
         )
 
         with mock.patch.object(throttled, 'warning'):
             config = throttled.load_config()
 
         self.assertEqual(config.getfloat('UNDERVOLT.AC', 'GPU'), -50)
-        self.assertEqual(config.getfloat('UNDERVOLT.BATTERY', 'GPU'), 0)
-
-    def test_loader_lets_the_synthesized_undervolt_profile_inherit_valid_defaults(self):
+        self.assertNotIn('UNDERVOLT.BATTERY', config)
+        self.assertEqual(
+            throttled._get_profiled_float(
+                config,
+                'UNDERVOLT',
+                'GPU',
+                profile='BATTERY',
+                source='BATTERY',
+                default=0.0,
+            ),
+            0.0,
+        )
+    def test_missing_undervolt_profile_does_not_inherit_ac_or_default_section(self):
         throttled = load_throttled()
         throttled.args.config = self.write_config(
             '[DEFAULT]\nCORE: -100\nCACHE: -100\n[GENERAL]\nEnabled: True\n[AC]\nUpdate_Rate_s: 5\n'
@@ -641,10 +658,37 @@ class ConfigValidationTests(unittest.TestCase):
         with mock.patch.object(throttled, 'warning'):
             config = throttled.load_config()
 
-        self.assertEqual(config.getfloat('UNDERVOLT.BATTERY', 'CORE'), -100)
-        self.assertEqual(config.getfloat('UNDERVOLT.BATTERY', 'CACHE'), -100)
-        self.assertEqual(config.getfloat('UNDERVOLT.BATTERY', 'GPU'), 0)
         self.assertEqual(config.getfloat('UNDERVOLT.AC', 'CORE'), -100)
+        self.assertNotIn('UNDERVOLT.BATTERY', config)
+        self.assertEqual(
+            throttled._get_profiled_float(
+                config,
+                'UNDERVOLT',
+                'CORE',
+                profile='BATTERY',
+                source='BATTERY',
+                default=0.0,
+            ),
+            0.0,
+        )
+    def test_loader_validates_composite_undervolt_and_iccmax_sections(self):
+        throttled = load_throttled()
+        throttled.args.config = self.write_config(
+            '[GENERAL]\nEnabled: True\n'
+            '[AC]\nUpdate_Rate_s: 5\n'
+            '[PERFORMANCE.BATTERY]\nUpdate_Rate_s: 5\n'
+            '[UNDERVOLT.PERFORMANCE.BATTERY]\nCORE: -50\nCACHE: bad\n'
+            '[ICCMAX.PERFORMANCE.BATTERY]\nCORE: 100\nCACHE: huge\n'
+        )
+
+        with mock.patch.object(throttled, 'warning') as warning:
+            config = throttled.load_config()
+
+        self.assertFalse(config.has_option('UNDERVOLT.PERFORMANCE.BATTERY', 'CACHE'))
+        self.assertFalse(config.has_option('ICCMAX.PERFORMANCE.BATTERY', 'CACHE'))
+        messages = [call.args[0] for call in warning.call_args_list]
+        self.assertTrue(any('UNDERVOLT.PERFORMANCE.BATTERY' in message for message in messages))
+        self.assertTrue(any('ICCMAX.PERFORMANCE.BATTERY' in message for message in messages))
 
     def test_loader_removes_masked_power_limits_from_both_layers(self):
         throttled = load_throttled()
@@ -671,7 +715,7 @@ class ConfigValidationTests(unittest.TestCase):
             config = throttled.load_config()
 
         self.assertEqual(config.getfloat('UNDERVOLT.AC', 'CORE'), 0.0)
-        self.assertEqual(config.getfloat('UNDERVOLT.BATTERY', 'CORE'), 0.0)
+        self.assertNotIn('UNDERVOLT.BATTERY', config)
         messages = [call.args[0] for call in warning.call_args_list]
         self.assertTrue(any('[UNDERVOLT.AC]' in message for message in messages))
         self.assertTrue(any('[DEFAULT]' in message for message in messages))

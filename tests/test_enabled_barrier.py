@@ -113,7 +113,8 @@ class EnabledBarrierTests(unittest.TestCase):
                                     with mock.patch.object(
                                         throttled, 'get_reset_thermal_status'
                                     ) as thermal_status:
-                                        throttled._power_thread(state, StopAfterWait())
+                                        with mock.patch.object(throttled, 'readmsr', return_value=0x1111):
+                                            throttled._power_thread(state, StopAfterWait())
 
         writemsr.assert_not_called()
         undervolt.assert_not_called()

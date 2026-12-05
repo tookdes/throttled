@@ -135,52 +135,55 @@ or `--no-start` to install without enabling or starting it.
 
 ## Configuration
 
-The configuration file is `/etc/throttled.conf`. It contains separate `[AC]`
-and `[BATTERY]` profiles for power limits, update intervals, temperature
-targets, and experimental controls:
+The configuration file is `/etc/throttled.conf`. The shipped file is
+intentionally **disabled by default** and contains only update-rate settings as
+active profile values. Hardware controls are opt-in.
 
 ```ini
 [GENERAL]
-Enabled: True
+Enabled: False
 Autoreload: True
 
 [AC]
 Update_Rate_s: 5
-PL1_Tdp_W: 44
-PL1_Duration_s: 28
-PL2_Tdp_W: 44
-PL2_Duration_S: 0.002
-Trip_Temp_C: 95
+# PL1_Tdp_W: 44
+# PL1_Duration_s: 28
+# PL2_Tdp_W: 44
+# PL2_Duration_s: 0.002
+# Trip_Temp_C: 95
+# HWP_Mode: False
 
 [BATTERY]
 Update_Rate_s: 30
-PL1_Tdp_W: 29
-PL1_Duration_s: 28
-PL2_Tdp_W: 44
-PL2_Duration_S: 0.002
-Trip_Temp_C: 85
 
-## Optional: profiles mapped to power-profiles-daemon active profiles
+## Optional mapping from power-profiles-daemon
 [PERFORMANCE]
 Update_Rate_s: 2
-PL1_Tdp_W: 51
-PL1_Duration_s: 56
-PL2_Tdp_W: 51
-PL2_Duration_S: 0.002
-Trip_Temp_C: 98
-HWP_Mode: True
-cTDP: 2
-Disable_BDPROCHOT: True
+# PL1_Tdp_W: 44
+# PL2_Tdp_W: 44
+# HWP_Mode: True
 ```
 
-These are project defaults, not recommendations for every system. Check your
-processor limits and cooling capacity before changing them. The service reloads
-valid configuration changes automatically when `Autoreload` is enabled.
+PPD profile changes and AC/battery changes wake the daemon immediately instead
+of waiting for the next polling interval. Missing PPD control sections fall
+back explicitly in this order: composite profile/source section, PPD profile,
+AC/BATTERY source section, then the global control section.
+
+`HWP_Mode` now changes only HWP EPP. It preserves minimum/maximum/desired
+performance fields and honors HWP package control. The old HP-specific
+175-ampere VR-current and fixed Uncore-ratio writes are **not** applied
+implicitly; the low-level helpers are retained only for future explicit,
+model-gated configuration.
+
+The service reloads valid configuration changes automatically when
+`Autoreload` is enabled.
 
 ### Undervolting and IccMax
 
-Voltage offsets can be configured independently in `[UNDERVOLT.AC]` and
-`[UNDERVOLT.BATTERY]`. Only zero or negative millivolt values down to -1000 mV
+Voltage offsets can be configured in source, PPD, or composite sections such
+as `[UNDERVOLT.AC]`, `[UNDERVOLT.PERFORMANCE]`, or
+`[UNDERVOLT.PERFORMANCE.BATTERY]`. Missing sections are not synthesized or
+filled with zeroes. Only zero or negative millivolt values down to -1000 mV
 are accepted (the hardware field is signed 11-bit); anything below is rejected.
 Start at zero and test small changes under load; values stable on one CPU can
 crash another CPU of the same model.

@@ -45,19 +45,21 @@ class PowerSourceFlipTests(unittest.TestCase):
         throttled = load_throttled()
         for source, options, expected in (
             ('AC', {'HWP_Mode': True}, True),
-            ('BATTERY', {'HWP_Mode': True}, False),
+            ('BATTERY', {'HWP_Mode': True}, None),
             ('AC', {'HWP_Mode': False}, False),
             ('AC', {}, None),
         ):
             with self.subTest(source=source, options=options):
                 throttled.power['source'] = source
-                self.assertIs(throttled._hwp_mode(make_config({'AC': options})), expected)
+                config = make_config({'AC': options})
+                self.assertIs(throttled._profile_hwp_mode(config, source, source), expected)
 
-    def test_resume_listener_checks_the_planes_each_key_actually_supports(self):
+    def test_resume_listener_follows_enabled_state(self):
         throttled = load_throttled()
 
         enabled = {'Enabled': True}
-        self.assertFalse(
+        disabled = {'Enabled': False}
+        self.assertTrue(
             throttled.should_listen_for_resume(make_config({'GENERAL': enabled, 'ICCMAX.AC': {'UNCORE': 200}}))
         )
         self.assertTrue(
@@ -65,6 +67,9 @@ class PowerSourceFlipTests(unittest.TestCase):
         )
         self.assertTrue(
             throttled.should_listen_for_resume(make_config({'GENERAL': enabled, 'UNDERVOLT.AC': {'ANALOGIO': -50}}))
+        )
+        self.assertFalse(
+            throttled.should_listen_for_resume(make_config({'GENERAL': disabled, 'ICCMAX.AC': {'CORE': 200}}))
         )
 
     def test_set_icc_max_honors_an_explicit_power_source(self):
@@ -107,12 +112,20 @@ class PowerSourceFlipTests(unittest.TestCase):
         with mock.patch.object(throttled, 'read_mchbar_base', return_value=0):
             with mock.patch.object(throttled, 'MMIO'):
                 with mock.patch.object(throttled, 'is_on_battery', return_value=False):
-                    with mock.patch.object(throttled, 'undervolt', lambda config, source=None: calls.append(('undervolt', source))):
-                        with mock.patch.object(throttled, 'set_icc_max', lambda config, source=None: calls.append(('iccmax', source))):
+                    with mock.patch.object(
+                        throttled,
+                        'undervolt',
+                        lambda config, source=None, profile=None: calls.append(('undervolt', source, profile)),
+                    ):
+                        with mock.patch.object(
+                            throttled,
+                            'set_icc_max',
+                            lambda config, source=None, profile=None: calls.append(('iccmax', source, profile)),
+                        ):
                             with mock.patch.object(throttled, 'log'):
                                 throttled.power_thread(state, StopAfterWait())
 
-        self.assertEqual(calls, [('undervolt', 'AC'), ('iccmax', 'AC')])
+        self.assertEqual(calls, [('undervolt', 'AC', 'AC'), ('iccmax', 'AC', 'AC')])
         self.assertEqual(throttled.power['source'], 'AC')
 
 
