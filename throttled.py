@@ -1054,14 +1054,6 @@ def set_icc_max(config, source=None, profile=None):
 
     actual_source = source or power.get('source') or 'AC'
     effective_profile = profile or actual_source
-    candidates = _control_section_candidates(
-        'ICCMAX',
-        profile=effective_profile,
-        source=actual_source,
-    )
-    if not any(section in config for section in candidates):
-        return
-
     for plane in CURRENT_PLANES:
         write_current_amp = _get_profiled_float(
             config,
@@ -1072,6 +1064,14 @@ def set_icc_max(config, source=None, profile=None):
             default=-1.0,
         )
         if write_current_amp is None or write_current_amp <= 0:
+            if any(
+                config.getfloat(section, plane, fallback=-1.0) > 0
+                for section in get_configured_control_sections(config, 'ICCMAX')
+            ):
+                warning(
+                    f'IccMax {plane:s} is not configured for the '
+                    f'{effective_profile:s} profile: leaving it untouched.'
+                )
             continue
         write_value = calc_icc_max_msr(plane, write_current_amp)
         writemsr('MSR_OC_MAILBOX', write_value)
