@@ -419,17 +419,21 @@ class PR394FixTests(unittest.TestCase):
         self.assertIs(state['config'], new_config)
         self.assertIs(state['regs'], new_regs)
 
-    def test_sleep_callback_reads_current_config_from_state(self):
+    def test_sleep_callback_reads_current_config_and_requests_profile_reapply(self):
         throttled = load_throttled()
         updated_config = make_config()
         state = {'config': updated_config}
-        calls = []
+        throttled.profile_wake_event.clear()
+        throttled.power['reapply_pending'] = False
 
-        with mock.patch.object(throttled, 'undervolt', lambda config: calls.append(('undervolt', config))):
-            with mock.patch.object(throttled, 'set_icc_max', lambda config: calls.append(('iccmax', config))):
+        with mock.patch.object(throttled, 'undervolt') as undervolt:
+            with mock.patch.object(throttled, 'set_icc_max') as iccmax:
                 throttled.handle_sleep_prepare(False, state)
 
-        self.assertEqual(calls, [('undervolt', updated_config), ('iccmax', updated_config)])
+        undervolt.assert_not_called()
+        iccmax.assert_not_called()
+        self.assertTrue(throttled.power['reapply_pending'])
+        self.assertTrue(throttled.profile_wake_event.is_set())
 
 
 if __name__ == '__main__':
