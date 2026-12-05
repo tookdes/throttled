@@ -232,7 +232,7 @@ class ConfigValidationTests(unittest.TestCase):
         ):
             throttled.main()
 
-        thread.assert_any_call(target=throttled.monitor, args=(mock.ANY, 0.5, cpuid))
+        thread.assert_any_call(target=throttled.monitor, args=(mock.ANY, 0.5, cpuid, config))
 
     def test_load_config_disables_malformed_power_limits(self):
         throttled = load_throttled()
