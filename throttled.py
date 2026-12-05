@@ -1868,8 +1868,8 @@ def test_msr_rw_capabilities(config=None):
         TESTMSR = False
 
 
-def monitor(exit_event, wait, cpuid=None):
-    """Live-display throttling causes and per-domain power until exit_event is set."""
+def monitor(exit_event, wait, cpuid=None, config=None):
+    """Live-display throttling causes/power without implicit OC-mailbox queries."""
     wait = max(0.1, wait)
     prev_energy = {}
     if MONITOR_POWER_DOMAINS:
@@ -1883,14 +1883,18 @@ def monitor(exit_event, wait, cpuid=None):
             for domain, msr in MONITOR_POWER_DOMAINS.items()
         }
 
-    if 'UNDERVOLT' in UNSUPPORTED_FEATURES:
+    if config is not None and not _has_configured_control(config, 'UNDERVOLT'):
+        log('[D] Undervolt offsets: not configured (OC mailbox not queried)')
+    elif 'UNDERVOLT' in UNSUPPORTED_FEATURES:
         log('[D] Undervolt offsets: unsupported')
     else:
         undervolt_values = get_undervolt(convert=True)
         undervolt_output = ' | '.join(f'{plane:s}: {undervolt_values[plane]:.2f} mV' for plane in VOLTAGE_PLANES)
         log(f'[D] Undervolt offsets: {undervolt_output:s}')
 
-    if 'ICCMAX' in UNSUPPORTED_FEATURES:
+    if config is not None and not _has_configured_control(config, 'ICCMAX'):
+        log('[D] IccMax: not configured (OC mailbox not queried)')
+    elif 'ICCMAX' in UNSUPPORTED_FEATURES:
         log('[D] IccMax: unsupported')
     else:
         iccmax_values = get_icc_max(convert=True)
@@ -2014,7 +2018,7 @@ def main():
 
     monitor_thread = None
     if args.monitor is not None:
-        monitor_thread = Thread(target=monitor, args=(exit_event, args.monitor, cpuid))
+        monitor_thread = Thread(target=monitor, args=(exit_event, args.monitor, cpuid, config))
         monitor_thread.daemon = True
         monitor_thread.start()
 
