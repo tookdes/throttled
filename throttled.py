@@ -892,6 +892,15 @@ def get_undervolt(plane=None, convert=False):
     return out
 
 
+def get_configured_control_sections(config, prefix):
+    """Return all configured control sections, including composite PPD/source sections."""
+    return [
+        section
+        for section in config.sections()
+        if section == prefix or section.startswith(prefix + '.')
+    ]
+
+
 def _control_section_candidates(prefix, profile=None, source=None):
     """Return explicit control-section precedence: composite -> PPD -> power -> global."""
     candidates = []
@@ -1133,7 +1142,7 @@ def load_config():
     # Runtime fallback is explicit: composite -> PPD -> AC/BATTERY -> global.
 
     # the mailbox field is signed 11-bit: reject anything below -1000 mV instead of wrapping it positive
-    for key in UNDERVOLT_KEYS:
+    for key in get_configured_control_sections(config, 'UNDERVOLT'):
         for plane in VOLTAGE_PLANES:
             if key in config:
                 for _ in range(2):
@@ -1158,17 +1167,14 @@ def load_config():
                             break
 
     # Check for CORE/CACHE values mismatch
-    for key in UNDERVOLT_KEYS:
-        if key in config:
-            if config.getfloat(key, 'CORE', fallback=0) != config.getfloat(key, 'CACHE', fallback=0):
-                warning('On Skylake and newer CPUs CORE and CACHE values should match!')
-                break
+    for key in get_configured_control_sections(config, 'UNDERVOLT'):
+        if config.getfloat(key, 'CORE', fallback=0) != config.getfloat(key, 'CACHE', fallback=0):
+            warning('On Skylake and newer CPUs CORE and CACHE values should match!')
+            break
 
     iccmax_enabled = False
     # check for invalid values (ie. <= 0 or > 0x3FF) in the IccMax settings
-    for key in ICCMAX_KEYS:
-        if key not in config:
-            continue
+    for key in get_configured_control_sections(config, 'ICCMAX'):
         for option in config[key]:
             if option in config.defaults():
                 continue
@@ -1790,8 +1796,8 @@ def check_cpu():
         fatal(f'Unable to identify CPU model: {e}')
 
 
-def _has_configured_control(config, sections):
-    return config is not None and any(section in config for section in sections)
+def _has_configured_control(config, prefix):
+    return config is not None and bool(get_configured_control_sections(config, prefix))
 
 
 def _hwp_is_configured(config):
@@ -1808,7 +1814,7 @@ def test_msr_rw_capabilities(config=None):
     global TESTMSR
     TESTMSR = True
     try:
-        if config is None or _has_configured_control(config, UNDERVOLT_KEYS):
+        if config is None or _has_configured_control(config, 'UNDERVOLT'):
             try:
                 log('[I] Testing if undervolt is supported...')
                 get_undervolt()
@@ -1818,7 +1824,7 @@ def test_msr_rw_capabilities(config=None):
         else:
             log('[I] Undervolt is not configured; OC mailbox capability probe skipped.')
 
-        if config is None or _has_configured_control(config, ICCMAX_KEYS):
+        if config is None or _has_configured_control(config, 'ICCMAX'):
             try:
                 log('[I] Testing if IccMax is supported...')
                 get_icc_max()
