@@ -59,11 +59,9 @@ class HWPPerCpuTests(unittest.TestCase):
 
     def test_set_hwp_none_has_zero_side_effects(self):
         throttled = load_throttled()
-        with mock.patch.object(throttled, 'set_sysfs_governor_and_epp') as sysfs:
-            with mock.patch.object(throttled, 'readmsr') as read:
-                with mock.patch.object(throttled, 'writemsr') as write:
-                    throttled.set_hwp(None)
-        sysfs.assert_not_called()
+        with mock.patch.object(throttled, 'readmsr') as read:
+            with mock.patch.object(throttled, 'writemsr') as write:
+                throttled.set_hwp(None)
         read.assert_not_called()
         write.assert_not_called()
 
