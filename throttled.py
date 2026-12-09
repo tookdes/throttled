@@ -19,7 +19,7 @@ from errno import EACCES, EIO, ENOENT, EPERM
 from platform import uname
 from subprocess import check_output, CalledProcessError, PIPE
 from threading import Condition, Event, Lock, Thread, current_thread, main_thread
-from time import monotonic, sleep, time
+from time import monotonic, sleep
 
 from mmio import MMIO, MMIOError
 from throttled_powercap import PowercapError, find_mmio_package_zone
@@ -1310,6 +1310,18 @@ def load_config():
                     f'[!] Overriding invalid "Trip_Temp_C" value in "{power_source:s}": {trip_temp:.1f} -> {valid_trip_temp:.1f}'
                 )
 
+        c_tdp = None
+        for _ in range(2):
+            try:
+                c_tdp = config.getint(power_source, 'cTDP', fallback=None)
+                if c_tdp is None or 0 <= c_tdp <= 2:
+                    break
+                raise ValueError(c_tdp)
+            except (ValueError, configparser.InterpolationError):
+                c_tdp = None
+                section = _remove_config_option(config, power_source, 'cTDP')
+                warning(f'Invalid "cTDP" value in [{section:s}]: ignoring it.', oneshot=False)
+
     # handle the case where only one of UNDERVOLT.AC, UNDERVOLT.BATTERY keys exists
     # by forcing the other key to all zeros (ie. no undervolt); synthesizing it
     # before the vetting below puts its [DEFAULT]-inherited planes through it too
@@ -2209,7 +2221,7 @@ def _power_thread(state, exit_event):
         periodic_hwp_due = (
             hwp_epp is not None
             and _hwp_should_reassert(config, effective_profile)
-            and next_hwp_write <= time()
+            and next_hwp_write <= monotonic()
         )
         hwp_due = event_hwp_due or periodic_hwp_due
 
@@ -2228,7 +2240,7 @@ def _power_thread(state, exit_event):
         applied_source = power_source
         applied_profile = effective_profile
         if hwp_due:
-            next_hwp_write = time() + HWP_INTERVAL
+            next_hwp_write = monotonic() + HWP_INTERVAL
 
         _wait_for_power_event(exit_event, get_update_rate(config, effective_profile))
 
@@ -2383,7 +2395,7 @@ def monitor(exit_event, wait, cpuid=None, config=None):
         if 'DRAM' in energy_units and cpuid is not None and cpuid[0] == 6 and cpuid[1] in FIXED_DRAM_ENERGY_UNIT_MODELS:
             energy_units['DRAM'] = 15.3e-6
         prev_energy = {
-            domain: (readmsr(msr, cpu=0) * energy_units[domain], time())
+            domain: (readmsr(msr, cpu=0) * energy_units[domain], monotonic())
             for domain, msr in MONITOR_POWER_DOMAINS.items()
         }
 
@@ -2417,9 +2429,10 @@ def monitor(exit_event, wait, cpuid=None, config=None):
         for power_plane, msr in MONITOR_POWER_DOMAINS.items():
             energy_unit = energy_units[power_plane]
             energy_j = readmsr(msr, cpu=0) * energy_unit
-            now = time()
+            now = monotonic()
             prev_j, prev_t = prev_energy[power_plane]
-            energy_w = ((energy_j - prev_j) % (2**32 * energy_unit)) / (now - prev_t)
+            elapsed = now - prev_t
+            energy_w = ((energy_j - prev_j) % (2**32 * energy_unit)) / elapsed if elapsed > 0 else 0.0
             prev_energy[power_plane] = (energy_j, now)
             stats2[power_plane] = f'{energy_w:.1f} W'
             # Package already includes Graphics; DRAM is a separate domain.

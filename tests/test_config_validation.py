@@ -56,7 +56,7 @@ class ConfigValidationTests(unittest.TestCase):
         throttled.UNSUPPORTED_FEATURES.extend(('UNDERVOLT', 'ICCMAX'))
         with (
             mock.patch.object(throttled, 'readmsr', side_effect=readmsr),
-            mock.patch.object(throttled, 'time', side_effect=(0, 1)),
+            mock.patch.object(throttled, 'monotonic', side_effect=(0, 1)),
             mock.patch.object(throttled, 'log') as log,
         ):
             throttled.monitor(StopAfterWait(), 1, cpuid=cpuid)
@@ -167,7 +167,7 @@ class ConfigValidationTests(unittest.TestCase):
             return 0
 
         with mock.patch.object(throttled, 'readmsr', side_effect=readmsr):
-            with mock.patch.object(throttled, 'time', side_effect=(0, 0, 0, 1, 1, 1)):
+            with mock.patch.object(throttled, 'monotonic', side_effect=(0, 0, 0, 1, 1, 1)):
                 with mock.patch.object(throttled, 'get_undervolt', return_value=dict.fromkeys(throttled.VOLTAGE_PLANES, 0)):
                     with mock.patch.object(throttled, 'get_icc_max', return_value=dict.fromkeys(throttled.CURRENT_PLANES, 0)):
                         with mock.patch.object(throttled, 'log') as log:
@@ -713,6 +713,64 @@ class ConfigValidationTests(unittest.TestCase):
         self.assertEqual(config.getfloat('UNDERVOLT', 'CACHE'), -100)
         self.assertEqual(config.getfloat('ICCMAX.AC', 'CORE'), 0.0)
         self.assertEqual(config.getfloat('ICCMAX.AC', 'GPU'), 100)
+
+
+    def test_loader_rejects_malformed_and_out_of_range_ctdp(self):
+        throttled = load_throttled()
+        throttled.args.config = self.write_config(
+            '[DEFAULT]\ncTDP: bad\n[GENERAL]\nEnabled: True\n'
+            '[AC]\nUpdate_Rate_s: 5\ncTDP: 1.5\n'
+            '[BATTERY]\nUpdate_Rate_s: 5\ncTDP: 3\n'
+        )
+
+        with mock.patch.object(throttled, 'warning') as warning:
+            config = throttled.load_config()
+
+        self.assertIsNone(config.getint('AC', 'cTDP', fallback=None))
+        self.assertIsNone(config.getint('BATTERY', 'cTDP', fallback=None))
+        messages = [call.args[0] for call in warning.call_args_list]
+        self.assertEqual(len(messages), 3)
+        self.assertTrue(any('[AC]' in message for message in messages))
+        self.assertTrue(any('[DEFAULT]' in message for message in messages))
+        self.assertTrue(any('[BATTERY]' in message for message in messages))
+
+        for value in ('-1', 'auto', '95%'):
+            with self.subTest(value=value):
+                throttled = load_throttled()
+                throttled.args.config = self.write_config(
+                    f'[GENERAL]\nEnabled: True\n[AC]\nUpdate_Rate_s: 5\ncTDP: {value}\n'
+                )
+                with mock.patch.object(throttled, 'warning'):
+                    config = throttled.load_config()
+                self.assertIsNone(config.getint('AC', 'cTDP', fallback=None))
+
+
+    def test_loader_accepts_valid_ctdp_values(self):
+        for value in (0, 1, 2):
+            with self.subTest(value=value):
+                throttled = load_throttled()
+                throttled.args.config = self.write_config(
+                    f'[GENERAL]\nEnabled: True\n[AC]\nUpdate_Rate_s: 5\ncTDP: {value}\n'
+                )
+                config = throttled.load_config()
+                self.assertEqual(config.getint('AC', 'cTDP'), value)
+
+
+    def test_monitor_handles_zero_elapsed_time(self):
+        throttled = load_throttled()
+        throttled.MONITOR_POWER_DOMAINS = {'Package': 'MSR_INTEL_PKG_ENERGY_STATUS'}
+        throttled.UNSUPPORTED_FEATURES.extend(('UNDERVOLT', 'ICCMAX'))
+
+        with (
+            mock.patch.object(throttled, 'readmsr', return_value=0),
+            mock.patch.object(throttled, 'monotonic', side_effect=(5.0, 5.0)),
+            mock.patch.object(throttled, 'log') as log,
+        ):
+            throttled.monitor(StopAfterWait(), 1)
+
+        output = next(call.args[0] for call in log.call_args_list if 'Package:' in call.args[0])
+        self.assertIn('Package: 0.0 W', output)
+        self.assertIn('Total: 0.0 W', output)
 
 
 if __name__ == '__main__':
