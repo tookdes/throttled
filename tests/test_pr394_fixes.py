@@ -514,20 +514,22 @@ class PR394FixTests(unittest.TestCase):
 
         mapping.close.assert_called_once_with()
 
-    def test_sleep_callback_reads_current_config_and_regs_from_state(self):
+    def test_resume_reads_reloaded_config_and_defers_work_to_power_thread(self):
         throttled = load_throttled()
-        updated_config = make_config()
-        updated_regs = {'AC': {}, 'BATTERY': {}}
-        state = {'config': updated_config, 'regs': updated_regs}
+        config = make_config()
+        state = {'config': config, 'regs': {}}
+        with mock.patch.object(throttled, 'apply_runtime_profile') as apply:
+            config.set('GENERAL', 'Enabled', 'False')
+            throttled.handle_sleep_prepare(False, state)
+            self.assertFalse(throttled.power['reapply_pending'])
+            self.assertFalse(throttled.profile_wake_event.is_set())
 
-        with mock.patch.object(throttled, 'find_mmio_package_zone', return_value=None):
-            with mock.patch.object(throttled, 'apply_runtime_profile') as apply:
-                throttled.handle_sleep_prepare(False, state)
+            state['config'] = make_config()
+            throttled.handle_sleep_prepare(False, state)
+            self.assertTrue(throttled.power['reapply_pending'])
+            self.assertTrue(throttled.profile_wake_event.is_set())
+            apply.assert_not_called()
 
-        apply.assert_called_once()
-        self.assertEqual(apply.call_args.args[:3], (updated_config, updated_regs, 'AC'))
-        self.assertTrue(apply.call_args.kwargs['apply_mailbox'])
-        self.assertFalse(apply.call_args.kwargs['apply_hwp'])
 
 if __name__ == '__main__':
     unittest.main()

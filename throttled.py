@@ -1660,7 +1660,7 @@ def _hwp_epp(config, source=None, profile=None):
         return epp
 
     legacy = config.getboolean('AC', 'HWP_Mode', fallback=None) if 'AC' in config else None
-    if legacy is None:
+    if legacy is None or source not in ('AC', 'BATTERY'):
         return None
     return HWP_PERFORMANCE_VALUE if legacy and source == 'AC' else HWP_DEFAULT_VALUE
 
