@@ -1154,6 +1154,18 @@ def load_config():
                     f'[!] Overriding invalid "Trip_Temp_C" value in "{power_source:s}": {trip_temp:.1f} -> {valid_trip_temp:.1f}'
                 )
 
+        c_tdp = None
+        for _ in range(2):
+            try:
+                c_tdp = config.getint(power_source, 'cTDP', fallback=None)
+                if c_tdp is None or 0 <= c_tdp <= 2:
+                    break
+                raise ValueError(c_tdp)
+            except (ValueError, configparser.InterpolationError):
+                c_tdp = None
+                section = _remove_config_option(config, power_source, 'cTDP')
+                warning(f'Invalid "cTDP" value in [{section:s}]: ignoring it.', oneshot=False)
+
     # Missing UNDERVOLT profile sections are intentionally not synthesized.
     # Runtime fallback is explicit: composite -> PPD -> AC/BATTERY -> global.
 
@@ -1299,9 +1311,11 @@ def calc_reg_values(platform_info, config):
         c_tdp_target_value = config.getint(power_source, 'cTDP', fallback=None)
         if c_tdp_target_value is not None:
             if platform_info['feature_programmable_tdp_limit'] != 1:
-                log("[W] cTDP setting not supported by this CPU")
+                warning('cTDP setting not supported by this CPU')
             elif platform_info['number_of_additional_tdp_profiles'] < c_tdp_target_value:
-                log("[W] the configured cTDP profile is not supported by this CPU")
+                warning('The configured cTDP profile is not supported by this CPU')
+            elif readmsr('MSR_CONFIG_TDP_CONTROL', 31, 31, cpu=0) == 1:
+                warning('MSR_CONFIG_TDP_CONTROL is locked by firmware: ignoring cTDP.')
             else:
                 valid_c_tdp_target_value = max(0, c_tdp_target_value)
                 regs[power_source]['MSR_CONFIG_TDP_CONTROL'] = valid_c_tdp_target_value
