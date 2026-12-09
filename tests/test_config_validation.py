@@ -56,7 +56,7 @@ class ConfigValidationTests(unittest.TestCase):
         throttled.UNSUPPORTED_FEATURES.extend(('UNDERVOLT', 'ICCMAX'))
         with (
             mock.patch.object(throttled, 'readmsr', side_effect=readmsr),
-            mock.patch.object(throttled, 'time', side_effect=(0, 1)),
+            mock.patch.object(throttled, 'monotonic', side_effect=(0, 1)),
             mock.patch.object(throttled, 'log') as log,
         ):
             throttled.monitor(StopAfterWait(), 1, cpuid=cpuid)
@@ -167,7 +167,7 @@ class ConfigValidationTests(unittest.TestCase):
             return 0
 
         with mock.patch.object(throttled, 'readmsr', side_effect=readmsr):
-            with mock.patch.object(throttled, 'time', side_effect=(0, 0, 0, 1, 1, 1)):
+            with mock.patch.object(throttled, 'monotonic', side_effect=(0, 0, 0, 1, 1, 1)):
                 with mock.patch.object(throttled, 'get_undervolt', return_value=dict.fromkeys(throttled.VOLTAGE_PLANES, 0)):
                     with mock.patch.object(throttled, 'get_icc_max', return_value=dict.fromkeys(throttled.CURRENT_PLANES, 0)):
                         with mock.patch.object(throttled, 'log') as log:
@@ -826,6 +826,23 @@ class ConfigValidationTests(unittest.TestCase):
             with mock.patch.object(throttled, 'warning'):
                 regs = throttled.calc_reg_values(supported, config)
         self.assertEqual(regs['AC']['MSR_CONFIG_TDP_CONTROL'], 1)
+
+
+    def test_monitor_handles_zero_elapsed_time(self):
+        throttled = load_throttled()
+        throttled.MONITOR_POWER_DOMAINS = {'Package': 'MSR_INTEL_PKG_ENERGY_STATUS'}
+        throttled.UNSUPPORTED_FEATURES.extend(('UNDERVOLT', 'ICCMAX'))
+
+        with (
+            mock.patch.object(throttled, 'readmsr', return_value=0),
+            mock.patch.object(throttled, 'monotonic', side_effect=(5.0, 5.0)),
+            mock.patch.object(throttled, 'log') as log,
+        ):
+            throttled.monitor(StopAfterWait(), 1)
+
+        output = next(call.args[0] for call in log.call_args_list if 'Package:' in call.args[0])
+        self.assertIn('Package: 0.0 W', output)
+        self.assertIn('Total: 0.0 W', output)
 
 
 if __name__ == '__main__':

@@ -17,7 +17,7 @@ from errno import EACCES, EIO, ENOENT, EPERM
 from platform import uname
 from subprocess import check_output, CalledProcessError, PIPE
 from threading import Condition, Event, Lock, Thread, current_thread, main_thread
-from time import time
+from time import monotonic
 
 from mmio import MMIO, MMIOError
 from throttled_version import __version__
@@ -1671,7 +1671,7 @@ def _power_thread(state, exit_event):
             hwp_mode = _profile_hwp_mode(config, effective_profile, power_source)
             if hwp_mode is not None:
                 set_hwp(hwp_mode)
-                next_hwp_write = time() + HWP_INTERVAL
+                next_hwp_write = monotonic() + HWP_INTERVAL
             applied_source = power_source
             applied_profile = effective_profile
 
@@ -1754,9 +1754,9 @@ def _power_thread(state, exit_event):
 
         wait_t = get_update_rate(config, effective_profile)
         hwp_mode = _profile_hwp_mode(config, effective_profile, power_source)
-        if hwp_mode is not None and next_hwp_write <= time():
+        if hwp_mode is not None and next_hwp_write <= monotonic():
             set_hwp(hwp_mode)
-            next_hwp_write = time() + HWP_INTERVAL
+            next_hwp_write = monotonic() + HWP_INTERVAL
 
         _wait_for_power_event(exit_event, wait_t)
 
@@ -1904,7 +1904,7 @@ def monitor(exit_event, wait, cpuid=None, config=None):
         if 'DRAM' in energy_units and cpuid is not None and cpuid[0] == 6 and cpuid[1] in FIXED_DRAM_ENERGY_UNIT_MODELS:
             energy_units['DRAM'] = 15.3e-6
         prev_energy = {
-            domain: (readmsr(msr, cpu=0) * energy_units[domain], time())
+            domain: (readmsr(msr, cpu=0) * energy_units[domain], monotonic())
             for domain, msr in MONITOR_POWER_DOMAINS.items()
         }
 
@@ -1938,9 +1938,10 @@ def monitor(exit_event, wait, cpuid=None, config=None):
         for power_plane, msr in MONITOR_POWER_DOMAINS.items():
             energy_unit = energy_units[power_plane]
             energy_j = readmsr(msr, cpu=0) * energy_unit
-            now = time()
+            now = monotonic()
             prev_j, prev_t = prev_energy[power_plane]
-            energy_w = ((energy_j - prev_j) % (2**32 * energy_unit)) / (now - prev_t)
+            elapsed = now - prev_t
+            energy_w = ((energy_j - prev_j) % (2**32 * energy_unit)) / elapsed if elapsed > 0 else 0.0
             prev_energy[power_plane] = (energy_j, now)
             stats2[power_plane] = f'{energy_w:.1f} W'
             # Package already includes Graphics; DRAM is a separate domain.
